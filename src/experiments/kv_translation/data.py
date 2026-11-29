@@ -37,11 +37,13 @@ def document_key(title):
 HOTPOT_TRAIN = 'distractor/train-00000-of-00002.parquet'
 
 
-def bridge_case(row):
+def bridge_case(row, flipped=False):
     """One bridge question as a Case: the first-hop passage is translated, the second is native, or None.
 
     Passage 2 is the supporting passage that contains the gold answer and Passage 1 is the other one.
     Questions whose answer is yes/no, missing from both passages, or present in both are skipped.
+    flipped swaps them: the passage holding the answer is translated and the bridge passage stays native, so the
+    native suffix alone cannot contain the answer.
     """
     titles, bodies = row['context']['title'], row['context']['sentences']
     support = list(dict.fromkeys(row['supporting_facts']['title']))
@@ -55,6 +57,8 @@ def bridge_case(row):
         return None
     second = holds[0]
     first = next(t for t in support if t != second)
+    if flipped:
+        first, second = second, first
     prompt = (f'Passage 1:\n{passages[first]}\n\nPassage 2:\n{passages[second]}'
               f'\n\nQuestion: {row["question"].strip()}\nAnswer:')
     return Case(row['id'], prompt, row['question'], answer, split_at='\n\nPassage 2:')
@@ -64,13 +68,13 @@ def hotpot_rows(path):
     return pq.read_table(hf_hub_download(HOTPOT[0], path, repo_type='dataset', revision=HOTPOT[1])).to_pylist()
 
 
-def bridge_cases(seed=20261119):
+def bridge_cases(seed=20261119, flipped=False):
     """HotpotQA validation bridge questions (see bridge_case), skipping questions that share an ID or
     document with the pinned training or test splits."""
     pinned = split_rows('train') + split_rows('test')
     seen_ids = {row['id'] for row in pinned}
     seen_docs = {doc for row in pinned for doc in row.get('documents', [])}
-    cases = [bridge_case(row) for row in hotpot_rows(HOTPOT[2])
+    cases = [bridge_case(row, flipped) for row in hotpot_rows(HOTPOT[2])
              if row['id'] not in seen_ids and not {document_key(t) for t in row['context']['title']} & seen_docs]
     cases = [case for case in cases if case]
     random.Random(seed).shuffle(cases)
