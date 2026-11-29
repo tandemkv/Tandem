@@ -131,6 +131,18 @@ def exact_layer0(name):
     return build
 
 
+def sink_keys(name, gamma):
+    """The translation with the header line native: exact native values, native keys scaled by gamma."""
+    def build(harness, prepared):
+        features = translated(name)(harness, prepared).clone()
+        header = [i for i in range(len(features)) if i not in set(body_tokens(harness, prepared))]
+        native = capture(harness.qwen, prepared.target_ids[:len(header)]).to(features.dtype)
+        features[header, 1] = native[:, 1]
+        features[header, 0] = gamma * native[:, 0]
+        return features
+    return build
+
+
 def native(dtype=None):
     """Control: Qwen's own prefix K/V, optionally rounded through dtype, to bound what any map can reach."""
     def build(harness, prepared):
@@ -181,6 +193,8 @@ CONDITIONS = {
     **{f'masked_scattered{p}_output3': masked_oracle('output3', f'scattered{p}') for p in FRACTIONS},
     'masked_scattered0_output3': masked_oracle('output3', 'scattered0'),
     'exact0_output3': exact_layer0('output3'),
+    **{f'sink{g}_{n}': sink_keys(n, g / 100) for g in (80, 90, 100) for n in ('output3', 'output5c3')},
+    **{f'oracle_hsnap{p}_output3': column_oracle('output3', f'hsnap{p}') for p in (15, 25, 50)},
     **{f'{kind}_{name}_output3': build('output3', name)
        for kind, build in (('oracle', column_oracle), ('masked', masked_oracle))
        for name in ('scattered100', 'hscattered75', 'hscattered100', 'hlead33', 'hsentence', 'sentence')},

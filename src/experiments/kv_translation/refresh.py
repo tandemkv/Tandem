@@ -168,9 +168,21 @@ SELECTIONS |= {f'{name}{p}': make(p / 100) for p in FRACTIONS
                for name, make in (('scattered', scattered), ('lead', lead), ('hub', hub))}
 
 
+def snapped(fraction):
+    """The first share of the body, cut after the last punctuation within 5 points of it (else exact)."""
+    def pick(harness, prepared):
+        tokens = body_tokens(harness, prepared)
+        pieces = [harness.tokenizers['qwen'].decode([prepared.target_ids[i]]) for i in tokens]
+        low, high = round((fraction - 0.05) * len(tokens)), round((fraction + 0.05) * len(tokens))
+        cuts = [j + 1 for j in range(max(low - 1, 0), min(high, len(tokens))) if pieces[j].rstrip(' ')[-1:] in tuple('.,;:\n')]
+        return tokens[:cuts[-1] if cuts else round(fraction * len(tokens))]
+    return pick
+
+
 SELECTIONS['sentence'] = sentence
+SELECTIONS |= {f'snap{p}': snapped(p / 100) for p in (15, 25, 50)}
 SELECTIONS |= {f'h{name}': with_header(SELECTIONS[name])
-               for name in ('scattered75', 'scattered100', 'lead33', 'sentence')}
+               for name in ('scattered75', 'scattered100', 'lead33', 'sentence', 'snap15', 'snap25', 'snap50')}
 
 
 @torch.no_grad()
