@@ -32,7 +32,9 @@ import torch
 import harness
 from conditions import Prepared
 from data import bridge_train_cases
+import hidden
 from mapper import capture, target_embeddings, to_cache, translate
+from refresh import body_tokens
 from metrics import entities
 from run import git_commit
 from train_keys import VALIDATION, attention, native_queries, rotate, train_cases, unrotated_keys
@@ -51,13 +53,14 @@ class Example:
     """Source K/V and native log-probabilities over the question and native answer for one prompt."""
 
     @torch.no_grad()
-    def __init__(self, h, case, device, header=0, answer_only=False, readout=False, skew=False):
+    def __init__(self, h, case, device, header=0, answer_only=False, readout=False, skew=False, split=0):
         p = Prepared(h, case)
         native, _ = h.generate(p.target_ids + p.suffix)
         self.ids = p.suffix + native['tokens'][:-1]
         self.native = native['answer']
         self.alignments = {'align': p.alignment, 'overlap': p.overlap}
         self.target = p.target_ids
+        self.fixed = len(p.target_ids) - len(body_tokens(h, p)) + split  # Native prefix tokens for a hidden map.
         self.answer = len(p.suffix) - 1  # The first teacher position that predicts an answer token.
         teacher = logits(h, p.target_ids + self.ids)[-len(self.ids):].float().log_softmax(-1)
         if answer_only:  # Keep the positions that predict the answer, from the last question token on.
@@ -94,6 +97,15 @@ def readout_error(h, example, features):
     return (((output(k, v) - target) ** 2).mean((1, 2, 3)) / (target ** 2).mean((1, 2, 3))).mean()
 
 
+def features_for(h, example, mapping, source):
+    """The translated prefix features for a linear map or a hidden-state translator."""
+    if 'hidden' in mapping:
+        return hidden.translate_hidden(h.qwen, mapping['hidden'], source, example.alignments['overlap'], example.target,
+                                       h.normalization, h.smol.config.num_key_value_heads, example.fixed)
+    return translate(source, example.alignments[mapping.get('pooling', 'align')], mapping, h.normalization,
+                     h.smol.config.num_key_value_heads, embed(h, example, mapping))
+
+
 def embed(h, example, mapping):
     return target_embeddings(h.qwen, example.target) if 'mix_emb' in mapping else None
 
@@ -104,8 +116,7 @@ def probe(h, probes, mapping):
     matched, hits, total = 0, 0, 0
     for example in probes:
         source, teacher = (t.to(h.device) for t in example.tensors)
-        features = translate(source, example.alignments[mapping.get('pooling', 'align')], mapping, h.normalization,
-                             h.smol.config.num_key_value_heads, embed(h, example, mapping))
+        features = features_for(h, example, mapping, source)
         student = logits(h, example.ids, to_cache(h.qwen, features))[example.answer:]
         needed = example.weights.to(h.device) >= 1.5
         hits += (student.argmax(-1) == teacher[example.answer:].argmax(-1))[needed].sum().item()
@@ -117,9 +128,7 @@ def probe(h, probes, mapping):
 
 def loss(h, example, mapping, readout=0.0, skew=False):
     source, teacher = (t.to(h.device) for t in example.tensors)
-    alignment = example.alignments[mapping.get('pooling', 'align')]
-    features = translate(source, alignment, mapping, h.normalization, h.smol.config.num_key_value_heads,
-                         embed(h, example, mapping))
+    features = features_for(h, example, mapping, source)
     if example.header is not None:  # The first prefix tokens come from Qwen itself, as in native_header.
         features = torch.cat([example.header.to(features), features[len(example.header):]])
     student = logits(h, example.ids, to_cache(h.qwen, features))[-len(teacher):].float().log_softmax(-1)
@@ -155,6 +164,9 @@ def main():
     parser.add_argument('--mix', type=int, default=0, help='Add a cross-token K/V residual with this bottleneck width')
     parser.add_argument('--mix-lr', type=float, default=3e-5)
     parser.add_argument('--embed', action='store_true', help='Let the mixing residual read the target token embedding')
+    parser.add_argument('--hidden', type=Path, help='Train a hidden-state translator from this stage-1 checkpoint')
+    parser.add_argument('--split', type=float, default=0.0,
+                        help='Hidden map: share of prompts with 16, 32 or 48 extra native body tokens')
     parser.add_argument('--lr', type=float, default=1e-5)
     parser.add_argument('--every', type=int, default=500, help='Validate and save this often')
     parser.add_argument('--validation', type=int, default=VALIDATION)
@@ -194,6 +206,11 @@ def main():
             mapping[name] = value.to(weights.device) if name == 'mix_layers' else torch.nn.Parameter(value.to(weights))
         groups.append({'params': [mapping[k] for k in ('mix_down', 'mix_conv', 'mix_up', 'mix_emb') if k in mapping],
                        'lr': args.mix_lr})
+    if args.hidden:  # A hidden-state translator replaces the linear map; --start only names the lineage.
+        stage1 = torch.load(args.hidden, map_location=h.device, weights_only=True)
+        module = hidden.build(stage1['state']).to(h.device)
+        mapping = {'hidden': module}
+        groups = [{'params': list(module.parameters()), 'lr': args.lr}]
     parameters = [p for group in groups for p in group['params']]
     optimizer = torch.optim.AdamW(groups, weight_decay=0)
     total = max(args.steps // args.accum, 1)
@@ -238,9 +255,11 @@ def main():
     best = validate(0)
     running = []
     optimizer.zero_grad(set_to_none=True)
+    splits = random.Random(20261129)
     for step, case in enumerate(fit, 1):
         try:
-            example = Example(h, case, h.device, args.header, args.answer_only, args.readout > 0, args.skew)
+            split = splits.choice((16, 32, 48)) if args.hidden and splits.random() < args.split else 0
+            example = Example(h, case, h.device, args.header, args.answer_only, args.readout > 0, args.skew, split)
         except ValueError as error:  # The prompt has no clean shared split for both tokenizers.
             print(f'skip {case.id}: {error}', flush=True)
             continue
@@ -257,8 +276,10 @@ def main():
             running.clear()
             current = validate(step)
             if current < best or probes:
-                state = {k: v.detach().cpu() for k, v in mapping.items() if torch.is_tensor(v)} | {
-                            'coupled': coupled, 'pooling': mapping['pooling'], 'skew': args.skew, 'bridge': args.bridge,
+                tensors = ({'kind': 'hidden', 'state': {k: v.detach().cpu() for k, v in mapping['hidden'].state_dict().items()}}
+                           if 'hidden' in mapping else {k: v.detach().cpu() for k, v in mapping.items() if torch.is_tensor(v)})
+                state = tensors | {
+                            'coupled': coupled, 'pooling': mapping.get('pooling', 'overlap'), 'split': args.split, 'skew': args.skew, 'bridge': args.bridge,
                             'accum': args.accum, 'warmup': args.warmup, 'cosine': args.cosine, 'mix_lr': args.mix_lr, 'mlp_lr': args.mlp_lr, 'start': args.start,
                             'offset': args.offset, 'header': args.header, 'answer_only': args.answer_only, 'readout': args.readout, 'steps': step, 'commit': git_commit(), 'lr': args.lr, 'validation': current}
                 if probes:  # Keep every checkpoint: the probe and the validation KL can disagree.

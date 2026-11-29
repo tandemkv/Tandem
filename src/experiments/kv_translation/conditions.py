@@ -1,6 +1,8 @@
 """Ways to build the Qwen prefix cache for a case. Each returns unrotated K/V features or None."""
 import torch
 
+import hidden
+
 from mapper import capture, overlap_alignment, split_prompt, target_embeddings, translate
 from refresh import FRACTIONS, SELECTIONS, body_tokens, refresh
 
@@ -26,6 +28,13 @@ def question_only(harness, prepared):
 def translated(name):
     def build(harness, prepared):
         checkpoint = harness.checkpoints[name]
+        if checkpoint.get('kind') == 'hidden':  # Hidden-state translator; the header line stays native.
+            if '_module' not in checkpoint:
+                checkpoint['_module'] = hidden.build(checkpoint['state']).to(harness.device)
+            header = len(prepared.target_ids) - len(body_tokens(harness, prepared))
+            return hidden.translate_hidden(harness.qwen, checkpoint['_module'], prepared.source, prepared.overlap,
+                                           prepared.target_ids, harness.normalization,
+                                           harness.smol.config.num_key_value_heads, header)
         embeddings = target_embeddings(harness.qwen, prepared.target_ids) if 'mix_emb' in checkpoint else None
         return translate(prepared.source, prepared.alignment_for(checkpoint), checkpoint,
                          harness.normalization, harness.smol.config.num_key_value_heads, embeddings)

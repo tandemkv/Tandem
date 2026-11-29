@@ -61,12 +61,11 @@ def keys_values(qwen, states):
     return torch.cat(out, dim=2).permute(1, 0, 2, 3)
 
 
-def translate_hidden(qwen, module, prepared, normalization, source_heads, header):
-    """The translated prefix cache, with the first `header` tokens taken from Qwen itself."""
-    e = target_embeddings(qwen, prepared.target_ids).float()
-    x = source_inputs(prepared.source, prepared.overlap, normalization, source_heads)
-    states = torch.cat((e[None], module(x, e)))
-    features = keys_values(qwen, states.to(qwen.dtype))
-    if header:
-        features = torch.cat((capture(qwen, prepared.target_ids[:header]).to(features), features[header:]))
+def translate_hidden(qwen, module, source, overlap, target_ids, normalization, source_heads, native=0):
+    """The translated prefix cache, with the first `native` tokens taken from Qwen itself."""
+    e = target_embeddings(qwen, target_ids).float()
+    x = source_inputs(source, overlap, normalization, source_heads)
+    features = keys_values(qwen, torch.cat((e[None], module(x, e))))
+    if native:
+        features = torch.cat((capture(qwen, target_ids[:native]).to(features), features[native:]))
     return features
