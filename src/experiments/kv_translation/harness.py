@@ -43,6 +43,18 @@ CHECKPOINTS = {  # name: (dataset path, sha256, dataset revision)
     'output4': ('experiments/output4-20261127-065421/output.pt',  # output3, rest of the second pass
                 'f9a6cde1a2e6d25cd0b897f8a77701161468d0336b88ae276c336d9ca8c7dbc0',
                 '58ccd341fadce9cd0d92fcf50a02e742df14135f'),
+    'output5a': ('experiments/output5ovk-20261127-141322/output.pt',  # output3 + overlap pooling + bridge 0.5, accum 8; best probe
+             'e32e2aaaa9498af9ff4ef7ef8c03dac72c914fd6f9c72ab435072f779649e517',
+             '1652374cc289cad3de0a3c51e752641e1757887f'),
+    'output5b': ('experiments/output5ovs-20261127-141322/output.pt',  # output5a recipe with the skew loss
+             '37976d6cbc5b574e2104dc7e43ea04756751d0458959d03603403bc332719833',
+             '7fc1028bc697faee009efe314358965371177efd'),
+    'output5c2': ('experiments/output5c2-20261127-190556/output.pt',  # output5b + 8-layer K/V mixing residual, cosine
+             'd7296edc50323baf31a7378fd9ea47197fc1805008fb675d57dabf6a9fdf4848',
+             '0b288711cf48e0ef3787ed43af5b951efeac6040'),
+    'output5c3': ('experiments/output5c3-20261127-190556/output.pt',  # output5c2 + target token embedding
+             '030e75646c341087b0260cb076a45af67b276a60ffe67529deac3f1f19fe83dd',
+             '81bb59ee588ad40b446a9a0b0b51e2331f25a112'),
 }
 MAX_NEW_TOKENS = 32
 
