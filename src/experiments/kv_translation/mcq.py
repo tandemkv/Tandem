@@ -9,7 +9,8 @@
 
 The passage is the translated prefix; the question and options stay native. Each condition picks the option
 label with the highest next-token log-probability after "Answer:". Retention is a condition's gold accuracy
-divided by the native cache's, the ratio Base Labs / Ramp report. Agreement is how often it picks native's choice.
+divided by the native cache's, the ratio Base Labs / Ramp report. Passage-gain retention is the share of native's gain
+over the question-only floor that a condition keeps. Agreement is how often it picks native's choice.
 
   mcq.py --task race --count 200 --out DIR   -> DIR/<task>-<time>/rows.jsonl, summary.json
 """
@@ -104,6 +105,8 @@ def main():
             print(f'{i}/{args.count} {case.id}', flush=True)
     summary = {'task': args.task, 'cases': len(rows)}
     native = [float(r['conditions']['native']['choice'] == r['gold']) for r in rows] if 'native' in args.conditions else None
+    floor = ([float(r['conditions']['question_only']['choice'] == r['gold']) for r in rows]
+             if 'question_only' in args.conditions else None)
     for name in args.conditions:
         correct = [float(r['conditions'][name]['choice'] == r['gold']) for r in rows]
         entry = {'accuracy': sum(correct) / len(rows), 'accuracy_ci95': bootstrap(correct)}
@@ -111,6 +114,9 @@ def main():
             entry['retention'] = entry['accuracy'] / max(sum(native) / len(rows), 1e-9)
             agree = [float(r['conditions'][name]['choice'] == r['conditions']['native']['choice']) for r in rows]
             entry['agreement_with_native'] = sum(agree) / len(rows)
+            if floor:  # The share of the passage's gain over the no-passage floor that this condition keeps.
+                gain = (sum(native) - sum(floor)) / len(rows)
+                entry['passage_gain_retention'] = (entry['accuracy'] - sum(floor) / len(rows)) / gain if gain else None
         summary[name] = entry
     (directory / 'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
