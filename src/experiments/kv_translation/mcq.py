@@ -12,13 +12,17 @@ label with the highest next-token log-probability after "Answer:". Retention is 
 divided by the native cache's, the ratio Base Labs / Ramp report. Passage-gain retention is the share of native's gain
 over the question-only floor that a condition keeps. Agreement is how often it picks native's choice.
 
+SQuAD is extractive: answers are generated greedily and scored by exact match and token F1.
+
   mcq.py --task race --count 200 --out DIR   -> DIR/<task>-<time>/rows.jsonl, summary.json
 """
 import argparse
 import ast
 import json
 import random
+import string
 import time
+from collections import Counter
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -35,6 +39,7 @@ TASKS = {  # name: (dataset, revision, file)
     'boolq': ('google/boolq', '35b264d03638db9f4ce671b711558bf7ff0f80d5', 'data/validation-00000-of-00001.parquet'),
     'quality': ('emozilla/quality', '7142df0407e16a99e5cda9188edc7db01e8c151a',
                 'data/validation-00000-of-00001-77baeb9538209706.parquet'),
+    'squad': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/validation-00000-of-00001.parquet'),
 }
 LETTERS = 'ABCD'
 
@@ -46,6 +51,11 @@ def items(task, count, seed=20261129):
     random.Random(seed).shuffle(rows)
     out = []
     for i, row in enumerate(rows[:count]):
+        if task == 'squad':  # Extractive: generated, scored by exact match and token F1 against the gold spans.
+            prompt = (f"Passage:\n{row['context'].strip()}\n\nQuestion: {row['question'].strip()}\n"
+                      "Answer with a short phrase from the passage.\nAnswer:")
+            out.append((Case(f'{task}-{i}', prompt, row['question']), None, list(row['answers']['text'])))
+            continue
         if task == 'boolq':
             passage, labels, gold = row['passage'], [' yes', ' no'], 0 if row['answer'] in (True, 'True') else 1
             choices = 'Answer yes or no.'
@@ -66,6 +76,27 @@ def choice(h, prepared, features, labels):
     ids = [h.tokenizers['qwen'].encode(label, add_special_tokens=False)[0] for label in labels]
     scores = logits[ids]
     return int(scores.argmax()), scores.tolist()
+
+
+def normalize(text):
+    """SQuAD answer normalization: lowercase, drop punctuation and articles, collapse spaces."""
+    text = ''.join(c for c in text.lower() if c not in set(string.punctuation))
+    return ' '.join(w for w in text.split() if w not in ('a', 'an', 'the'))
+
+
+def squad_scores(answer, golds):
+    """Exact match and token F1 of the first line of an answer, best over the gold spans."""
+    guess = normalize(answer.strip().split('\n')[0])
+    em, f1 = 0.0, 0.0
+    for gold in golds:
+        gold = normalize(gold)
+        em = max(em, float(guess == gold))
+        common = Counter(guess.split()) & Counter(gold.split())
+        overlap = sum(common.values())
+        if overlap:
+            precision, recall = overlap / len(guess.split()), overlap / len(gold.split())
+            f1 = max(f1, 2 * precision * recall / (precision + recall))
+    return em, f1
 
 
 def bootstrap(values, rounds=2000, seed=0):
@@ -97,13 +128,31 @@ def main():
                 continue
             row = {'id': case.id, 'gold': gold, 'conditions': {}}
             for name in args.conditions:
-                pick, scores = choice(h, p, CONDITIONS[name](h, p), labels)
-                row['conditions'][name] = {'choice': pick, 'scores': scores}
+                features = CONDITIONS[name](h, p)
+                if labels is None:  # Extractive task: greedy answer, scored against the gold spans.
+                    answer, _ = h.generate(p.suffix, h.cache(features))
+                    em, f1 = squad_scores(answer['answer'], gold)
+                    row['conditions'][name] = {'answer': answer['answer'], 'em': em, 'f1': f1}
+                else:
+                    pick, scores = choice(h, p, features, labels)
+                    row['conditions'][name] = {'choice': pick, 'scores': scores}
             rows.append(row)
             stream.write(json.dumps(row) + '\n')
             stream.flush()
             print(f'{i}/{args.count} {case.id}', flush=True)
     summary = {'task': args.task, 'cases': len(rows)}
+    if args.task == 'squad':
+        for name in args.conditions:
+            summary[name] = {k: sum(r['conditions'][name][k] for r in rows) / len(rows) for k in ('em', 'f1')}
+        base, floor = summary.get('native'), summary.get('question_only')
+        for name in args.conditions:
+            if base:
+                summary[name]['f1_retention'] = summary[name]['f1'] / max(base['f1'], 1e-9)
+                if floor and base['f1'] > floor['f1']:
+                    summary[name]['f1_gain_retention'] = (summary[name]['f1'] - floor['f1']) / (base['f1'] - floor['f1'])
+        (directory / 'summary.json').write_text(json.dumps(summary, indent=2))
+        print(json.dumps(summary, indent=2))
+        return
     native = [float(r['conditions']['native']['choice'] == r['gold']) for r in rows] if 'native' in args.conditions else None
     floor = ([float(r['conditions']['question_only']['choice'] == r['gold']) for r in rows]
              if 'question_only' in args.conditions else None)
