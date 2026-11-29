@@ -1,0 +1,120 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "torch==2.9.1", "transformers==4.57.1", "accelerate==1.9.0", "bitsandbytes==0.50.2",
+#   "safetensors==0.6.2", "huggingface-hub==0.36.0", "pyarrow==21.0.0",
+# ]
+# ///
+"""Gold accuracy retention on multiple-choice reading, comparable to Speculative Encoding's headline metric.
+
+The passage is the translated prefix; the question and options stay native. Each condition picks the option
+label with the highest next-token log-probability after "Answer:". Retention is a condition's gold accuracy
+divided by the native cache's, the ratio Base Labs / Ramp report. Agreement is how often it picks native's choice.
+
+  mcq.py --task race --count 200 --out DIR   -> DIR/<task>-<time>/rows.jsonl, summary.json
+"""
+import argparse
+import ast
+import json
+import random
+import time
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import torch
+from huggingface_hub import hf_hub_download
+
+import harness
+from conditions import CONDITIONS, Prepared
+from data import Case
+from run import git_commit
+
+TASKS = {  # name: (dataset, revision, file)
+    'race': ('ehovy/race', '2fec9fd81f1dc971569a9b729c43f2f0e6436637', 'high/test-00000-of-00001.parquet'),
+    'boolq': ('google/boolq', '35b264d03638db9f4ce671b711558bf7ff0f80d5', 'data/validation-00000-of-00001.parquet'),
+    'quality': ('emozilla/quality', '7142df0407e16a99e5cda9188edc7db01e8c151a',
+                'data/validation-00000-of-00001-77baeb9538209706.parquet'),
+}
+LETTERS = 'ABCD'
+
+
+def items(task, count, seed=20261129):
+    """(case, labels, gold index) for a fixed random sample of the task."""
+    repo, revision, path = TASKS[task]
+    rows = pq.read_table(hf_hub_download(repo, path, repo_type='dataset', revision=revision)).to_pylist()
+    random.Random(seed).shuffle(rows)
+    out = []
+    for i, row in enumerate(rows[:count]):
+        if task == 'boolq':
+            passage, labels, gold = row['passage'], [' yes', ' no'], 0 if row['answer'] in (True, 'True') else 1
+            choices = 'Answer yes or no.'
+        else:
+            options = ast.literal_eval(row['options']) if isinstance(row['options'], str) else row['options']
+            passage, labels = row['article'], [f' {LETTERS[j]}' for j in range(len(options))]
+            gold = LETTERS.index(row['answer']) if task == 'race' else int(row['answer'])
+            choices = '\n'.join(f'{LETTERS[j]}. {o}' for j, o in enumerate(options))
+        prompt = f"Passage:\n{passage.strip()}\n\nQuestion: {row['question'].strip()}\n{choices}\nAnswer:"
+        out.append((Case(f'{task}-{i}', prompt, row['question']), labels, gold))
+    return out
+
+
+@torch.no_grad()
+def choice(h, prepared, features, labels):
+    """Index of the label with the highest log-probability after the suffix, and the label log-probs."""
+    logits = h.forward(prepared.suffix, h.cache(features)).logits[0, -1].float().log_softmax(-1)
+    ids = [h.tokenizers['qwen'].encode(label, add_special_tokens=False)[0] for label in labels]
+    scores = logits[ids]
+    return int(scores.argmax()), scores.tolist()
+
+
+def bootstrap(values, rounds=2000, seed=0):
+    rng, n = random.Random(seed), len(values)
+    means = sorted(sum(rng.choice(values) for _ in range(n)) / n for _ in range(rounds))
+    return [means[int(0.025 * rounds)], means[int(0.975 * rounds)]]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--task', choices=tuple(TASKS), required=True)
+    parser.add_argument('--count', type=int, default=200)
+    parser.add_argument('--conditions', nargs='+', default=['question_only', 'native', 'output3'])
+    parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    directory = args.out / f'{args.task}-{time.strftime("%Y%m%d-%H%M%S")}'
+    directory.mkdir(parents=True)
+    h = harness.Harness(args.device)
+    (directory / 'config.json').write_text(json.dumps({'task': args.task, 'dataset': TASKS[args.task], 'count': args.count,
+                                                       'conditions': args.conditions, 'commit': git_commit()}, indent=2))
+    rows = []
+    with (directory / 'rows.jsonl').open('x') as stream:
+        for i, (case, labels, gold) in enumerate(items(args.task, args.count), 1):
+            try:
+                p = Prepared(h, case)
+            except ValueError as error:  # No clean shared split for both tokenizers.
+                print(f'skip {case.id}: {error}', flush=True)
+                continue
+            row = {'id': case.id, 'gold': gold, 'conditions': {}}
+            for name in args.conditions:
+                pick, scores = choice(h, p, CONDITIONS[name](h, p), labels)
+                row['conditions'][name] = {'choice': pick, 'scores': scores}
+            rows.append(row)
+            stream.write(json.dumps(row) + '\n')
+            stream.flush()
+            print(f'{i}/{args.count} {case.id}', flush=True)
+    summary = {'task': args.task, 'cases': len(rows)}
+    native = [float(r['conditions']['native']['choice'] == r['gold']) for r in rows] if 'native' in args.conditions else None
+    for name in args.conditions:
+        correct = [float(r['conditions'][name]['choice'] == r['gold']) for r in rows]
+        entry = {'accuracy': sum(correct) / len(rows), 'accuracy_ci95': bootstrap(correct)}
+        if native:
+            entry['retention'] = entry['accuracy'] / max(sum(native) / len(rows), 1e-9)
+            agree = [float(r['conditions'][name]['choice'] == r['conditions']['native']['choice']) for r in rows]
+            entry['agreement_with_native'] = sum(agree) / len(rows)
+        summary[name] = entry
+    (directory / 'summary.json').write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == '__main__':
+    main()
