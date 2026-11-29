@@ -14,6 +14,7 @@ per-head RMS-normalized K/V MSE plus MSE between unit-RMS predicted and native l
 """
 import argparse
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -65,6 +66,9 @@ def main():
     parser.add_argument('--accum', type=int, default=8, help='Prompts per optimizer step')
     parser.add_argument('--lr', type=float, default=3e-4)
     parser.add_argument('--width', type=int, default=192)
+    parser.add_argument('--resume', type=Path, help='Continue from this hidden.pt')
+    parser.add_argument('--offset', type=int, default=0, help='Skip this many stream prompts, to continue a run')
+    parser.add_argument('--cosine', type=float, default=0.0, help='Decay lr to this share of it over the run')
     parser.add_argument('--bridge', type=float, default=0.5, help='Share of prompts in the bridge format')
     parser.add_argument('--every', type=int, default=400)
     parser.add_argument('--validation', type=int, default=50)
@@ -78,10 +82,16 @@ def main():
     config, smol = h.qwen.config, h.smol.config
     source_dim = 2 * len(SOURCE_LAYERS) * smol.num_key_value_heads * (smol.hidden_size // smol.num_attention_heads)
     module = HiddenTranslator(source_dim, config.num_hidden_layers, config.hidden_size, args.width).to(h.device)
+    if args.resume:
+        module.load_state_dict(torch.load(args.resume, map_location=h.device, weights_only=True)['state'])
     optimizer = torch.optim.AdamW(module.parameters(), lr=args.lr, weight_decay=0)
+    total = max(args.steps // args.accum, 1)
+    schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: args.cosine + (1 - args.cosine) * 0.5 * (
+        1 + math.cos(math.pi * min(1.0, n / total))) if args.cosine else 1.0)
     fit, held = train_cases()
     bridge, plain, choose = iter(bridge_train_cases()), iter(fit), random.Random(20261129)
-    stream = [next(bridge) if choose.random() < args.bridge else next(plain) for _ in range(args.steps)]
+    stream = [next(bridge) if choose.random() < args.bridge else next(plain) for _ in range(args.offset + args.steps)]
+    stream = stream[args.offset:]
     held = [Example(h, case, 'cpu') for case in held[:args.validation]]
     log = (args.out / 'log.jsonl').open('a')
 
@@ -110,13 +120,14 @@ def main():
         if step % args.accum == 0:
             torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
+            schedule.step()
             optimizer.zero_grad(set_to_none=True)
         if step % args.every == 0 or step == args.steps:
             current = validate(step)
             if current < best:
                 best = current
                 torch.save({'kind': 'hidden', 'state': {k: v.detach().cpu() for k, v in module.state_dict().items()},
-                            'steps': step, 'lr': args.lr, 'width': args.width, 'bridge': args.bridge,
+                            'steps': step, 'offset': args.offset, 'resume': str(args.resume or ''), 'cosine': args.cosine, 'lr': args.lr, 'width': args.width, 'bridge': args.bridge,
                             'commit': git_commit(), 'validation': current}, args.out / 'hidden.pt')
     print(f'best validation {best:.4f}')
 
