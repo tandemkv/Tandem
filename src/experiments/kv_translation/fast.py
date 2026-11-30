@@ -9,7 +9,6 @@ import torch
 from transformers import DynamicCache
 from transformers.models.qwen2.modeling_qwen2 import rotate_half
 
-from mapper import pool
 
 
 class FastMap:
@@ -40,14 +39,22 @@ class FastMap:
             self.up = (checkpoint['mix_up'].float() * scale[:, None, :]).to(dtype)
             self.emb = checkpoint['mix_emb'].to(dtype) if 'mix_emb' in checkpoint else None
 
-    @torch.no_grad()
-    def __call__(self, source, rows, embeddings=None, start=0):
-        """Translated features [token, role, layer-head, dim] for target tokens start.. (rows are overlap rows)."""
+    @staticmethod
+    def plan(rows, device, start=0):
+        """The pooling plan for target tokens start.. (minus the halo): CPU work done once per tokenized prefix."""
         first = max(start - 2, 0)
-        source, alignment = pool(source, rows[first:])
-        valid = torch.tensor([i >= 0 for i in alignment], device=source.device)
-        x = source.to(self.dtype)  # [token, role, layer-head, dim]
-        count = len(x)
+        pairs = [(t, i, w) for t, row in enumerate(rows[first:]) for i, w in row]
+        t, i, w = (torch.tensor(column, device=device) for column in zip(*pairs))
+        valid = torch.tensor([bool(row) for row in rows[first:]], device=device)
+        return t, i, w.float(), valid, first, start - first
+
+    @torch.no_grad()
+    def __call__(self, source, plan, embeddings=None):
+        """Translated features [token, role, layer-head, dim] for the plan's tokens; embeddings cover the prefix."""
+        t, i, w, valid, first, halo = plan
+        count = len(valid)
+        x = torch.zeros(count, source[0].numel(), device=source.device, dtype=self.dtype)
+        x = x.index_add_(0, t, source.flatten(1)[i].to(self.dtype) * w[:, None].to(self.dtype)).view(count, *source.shape[1:])
         grouped = x.unflatten(-2, (-1, self.heads)).flatten(-2)  # [token, role, source layer, heads * dim]
         inputs = grouped[:, :, self.layers].flatten(-2)  # [token, role, target layer, inputs]
         y = torch.einsum('trli,rlio->trlo', inputs, self.a) + self.b
@@ -56,7 +63,7 @@ class FastMap:
             z = (torch.einsum('ti,lio->lot', grouped[:, :, self.mix_layers].flatten(1), self.down)
                  + self.down_bias[..., None]) * valid[None, None]
             if self.emb is not None:
-                e = embeddings[first:].to(self.dtype)
+                e = embeddings[first:first + count].to(self.dtype)
                 z = z + torch.einsum('ti,lio->lot', e / e.float().pow(2).mean(-1, keepdim=True).sqrt().to(self.dtype),
                                      self.emb)
             layers, width, _ = z.shape
@@ -64,7 +71,7 @@ class FastMap:
                                                padding=self.conv.shape[-1] // 2, groups=layers * width)
             delta = torch.einsum('lot,lop->tlp', torch.nn.functional.silu(mixed.view(layers, width, count) + z), self.up)
             y = y + delta.unflatten(-1, (2, -1)).transpose(1, 2)
-        return y.reshape(count, *self.shape)[start - first:]
+        return y.reshape(count, *self.shape)[halo:]
 
 
 @torch.no_grad()

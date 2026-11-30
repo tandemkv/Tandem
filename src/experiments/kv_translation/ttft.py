@@ -76,6 +76,10 @@ def main():
         ids, n = p.target_ids, len(p.target_ids)
         embeddings = target_embeddings(h.qwen, ids)
         row = {'length': n, 'source_tokens': len(p.source_ids), 'suffix_tokens': len(p.suffix)}
+        plans, started = {}, time.perf_counter()
+        for lead in {0.0, *args.leads}:  # CPU alignment work, once per tokenized prefix; reported, not in the GPU times.
+            plans[round(lead * n)] = FastMap.plan(p.overlap, h.device, round(lead * n))
+        row['plan_ms'] = (time.perf_counter() - started) * 1000 / len(plans)
         row['source_prefill_ms'] = timed(lambda: capture(h.smol, p.source_ids), args.repeats)
         row['native_ms'] = timed(lambda: h.forward(ids + p.suffix), args.repeats)
         for lead in args.leads:
@@ -88,15 +92,15 @@ def main():
 
             def fused():  # Native lead prefill, then the fused map on the rest only.
                 cache = h.forward(ids[:count]).past_key_values if count else None
-                h.forward(p.suffix, fast_cache(h.qwen, fast(p.source, p.overlap, embeddings, count), cache))
+                h.forward(p.suffix, fast_cache(h.qwen, fast(p.source, plans[count], embeddings), cache))
             row[f'translated{round(lead * 100)}_ms'] = timed(reference, args.repeats)
             row[f'fused{round(lead * 100)}_ms'] = timed(fused, args.repeats)
         row['map_ms'] = timed(lambda: build(h, p), args.repeats)
-        row['fused_map_ms'] = timed(lambda: fast(p.source, p.overlap, embeddings), args.repeats)
-        reference_features, fused_features = build(h, p).float(), fast(p.source, p.overlap, embeddings).float()
+        row['fused_map_ms'] = timed(lambda: fast(p.source, plans[0], embeddings), args.repeats)
+        reference_features, fused_features = build(h, p).float(), fast(p.source, plans[0], embeddings).float()
         row['fused_relative_error'] = ((fused_features - reference_features).norm() / reference_features.norm()).item()
         logits = [h.forward(p.suffix, c).logits[0, -1].float().log_softmax(-1) for c in
-                  (h.cache(build(h, p)), fast_cache(h.qwen, fast(p.source, p.overlap, embeddings)))]
+                  (h.cache(build(h, p)), fast_cache(h.qwen, fast(p.source, plans[0], embeddings)))]
         row['fused_kl'] = (logits[0].exp() * (logits[0] - logits[1])).sum().item()
         row['fused_same_top1'] = bool(logits[0].argmax() == logits[1].argmax())
         print(json.dumps(row), flush=True)
