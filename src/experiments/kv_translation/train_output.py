@@ -35,7 +35,7 @@ from data import bridge_train_cases
 import hidden
 from mapper import capture, target_embeddings, to_cache, translate
 from refresh import body_tokens
-from metrics import entities
+from metrics import entities, first_sentence, token_f1
 from run import git_commit
 from train_keys import VALIDATION, attention, native_queries, rotate, train_cases, unrotated_keys
 
@@ -120,8 +120,9 @@ def embed(h, example, mapping):
 
 @torch.no_grad()
 def probe(h, probes, mapping):
-    """Greedy entity match with native, and top-1 on answer positions that depend on passage 1 (w >= 1.5)."""
-    matched, hits, total, kept, known = 0, 0, 0, 0, 0
+    """Greedy agreement with native (entity match, first-sentence token F1), top-1 on answer positions that depend
+    on passage 1 (w >= 1.5), and gold kept where native has it."""
+    matched, overlap, hits, total, kept, known = 0, 0.0, 0, 0, 0, 0
     for example in probes:
         source, teacher = (t.to(h.device) for t in example.tensors)
         features = features_for(h, example, mapping, source)
@@ -131,10 +132,11 @@ def probe(h, probes, mapping):
         total += needed.sum().item()
         answer, _ = h.generate(example.ids[:example.answer + 1], to_cache(h.qwen, features))
         matched += entities(answer['answer']) == entities(example.native)
+        overlap += token_f1(answer['answer'], first_sentence(example.native))
         if example.gold and example.gold.lower() in example.native.lower():  # Facts native Qwen gets right.
             known += 1
             kept += example.gold.lower() in answer['answer'].lower()
-    return matched / len(probes), hits / max(total, 1), kept / max(known, 1)
+    return matched / len(probes), overlap / len(probes), hits / max(total, 1), kept / max(known, 1)
 
 
 def loss(h, example, mapping, readout=0.0, skew=False):
@@ -272,15 +274,18 @@ def main():
             value = sum(loss(h, e, mapping).item() for e in held) / len(held)
         record = {'step': step, 'validation': value, 'time': time.time()}
         if probes:
-            record['probe_entities'], record['probe_p1_top1'], record['probe_gold_kept'] = probe(h, probes, mapping)
+            (record['probe_entities'], record['probe_f1'], record['probe_p1_top1'],
+             record['probe_gold_kept']) = probe(h, probes, mapping)
+            record['probe_agreement'] = (record['probe_entities'] + record['probe_f1']) / 2
         log.write(json.dumps(record) + '\n')
         log.flush()
         print(f'step {step} validation output KL {value:.4f}' + (
-            f" probe entities {record['probe_entities']:.3f} p1 top1 {record['probe_p1_top1']:.3f}"
+            f" probe agreement {record['probe_agreement']:.3f} entities {record['probe_entities']:.3f}"
+            f" f1 {record['probe_f1']:.3f} p1 top1 {record['probe_p1_top1']:.3f}"
             f" gold kept {record['probe_gold_kept']:.3f}" if probes else ''),
             flush=True)
-        if probes:  # Flipped probes pick checkpoints by facts kept; bridge probes by entity match.
-            return -record['probe_gold_kept'] if args.flipped_probes else -record['probe_entities']
+        if probes:  # Judge-free agreement with native picks checkpoints; p1 top-1 breaks ties.
+            return -record['probe_agreement'] - 1e-3 * record['probe_p1_top1']
         return value
 
     best = validate(0)
