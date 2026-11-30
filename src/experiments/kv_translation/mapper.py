@@ -44,11 +44,12 @@ def overlap_alignment(text, tokenizers, source_count, target_count):
 
 def pool(source, rows):
     """Source features pooled onto target tokens by overlap weights. Tokens with no overlap get -1."""
-    weights = torch.zeros(len(rows), len(source), device=source.device)
-    for t, row in enumerate(rows):
-        for i, w in row:
-            weights[t, i] = w
-    pooled = (weights @ source.flatten(1).float()).view(len(rows), *source.shape[1:]).to(source.dtype)
+    pairs = [(t, i, w) for t, row in enumerate(rows) for i, w in row]
+    pooled = torch.zeros(len(rows), source[0].numel(), device=source.device)
+    if pairs:  # One weighted gather and scatter-add, built on the CPU in a single transfer.
+        t, i, w = (torch.tensor(column, device=source.device) for column in zip(*pairs))
+        pooled.index_add_(0, t, source.flatten(1)[i].float() * w.float()[:, None])
+    pooled = pooled.view(len(rows), *source.shape[1:]).to(source.dtype)
     return pooled, [t if row else -1 for t, row in enumerate(rows)]
 
 
