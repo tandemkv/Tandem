@@ -2,6 +2,7 @@
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -14,8 +15,8 @@ REPO = 'tandemkv/paired-kv-qwen-smollm'
 REVISION = '27744a02d7d5f0abe61216612c46ec3b2a0bb52e'
 RUN = 'experiments/ridge-32k.C70bPO'
 PARENT_REVISION = 'ba8bfb17f27e5e6e10571093814c75a0c1fbef5c'
-NORMALIZATION = ('experiments/continuation-ada-full-tokens-32-20261029/best.pt',
-                 '713c5c140c01d42b26514025c4624a74d4493fa175243e4eb202a30c852371ad')
+NORMALIZATION = ('experiments/continuation-ada-full-tokens-32-20261029/best.pt',  # (path, sha256, revision)
+                 '713c5c140c01d42b26514025c4624a74d4493fa175243e4eb202a30c852371ad', PARENT_REVISION)
 MODELS = {
     'smol': ('HuggingFaceTB/SmolLM2-360M-Instruct', 'a10cc1512eabd3dde888204e902eca88bddb4951'),
     'qwen': ('Qwen/Qwen2.5-0.5B-Instruct', '7ae557604adf67be50417f59c2c2f167def9a775'),
@@ -59,6 +60,19 @@ CHECKPOINTS = {  # name: (dataset path, sha256, dataset revision)
                 '7eaf619dfc62f4af4499984d21d21bd4e4958f721412d5f533fd1db39f8ddf6e',
                 '0070823eaf4a1b96a9a9a1a6a62a3737fe13ebb0'),
 }
+LARGE = {  # TANDEM_PAIR=large: the scale check. Its normalization and maps come from ridge_fit.py.
+    'models': {
+        'smol': ('HuggingFaceTB/SmolLM2-1.7B-Instruct', '31b70e2e869a7173562077fd711b654946d38674'),
+        'qwen': ('Qwen/Qwen2.5-1.5B-Instruct', '989aa7980e4cf806f80c7fef2b1adb7bc71aa306'),
+    },
+    'normalization': None,
+    'checkpoints': {},
+}
+PAIR = os.environ.get('TANDEM_PAIR', 'small')
+if PAIR == 'large':
+    MODELS, NORMALIZATION, CHECKPOINTS = LARGE['models'], LARGE['normalization'], LARGE['checkpoints']
+elif PAIR != 'small':
+    raise ValueError(f'Unknown TANDEM_PAIR {PAIR!r}')
 MAX_NEW_TOKENS = 32
 
 
@@ -94,7 +108,8 @@ class Harness:
             for k, (m, r) in MODELS.items()}
         self.qwen, self.smol = self.models['qwen'], self.models['smol']
         load = lambda path, **kw: torch.load(download(path, **kw), map_location=device, weights_only=True)
-        self.normalization = load(NORMALIZATION[0], revision=PARENT_REVISION, sha256=NORMALIZATION[1])['model']
+        self.normalization = (load(NORMALIZATION[0], revision=NORMALIZATION[2], sha256=NORMALIZATION[1])['model']
+                              if NORMALIZATION else None)
         self.checkpoints = {name: load(path, revision=revision, sha256=digest)
                             for name, (path, digest, revision) in CHECKPOINTS.items()}
         eos = self.qwen.generation_config.eos_token_id
