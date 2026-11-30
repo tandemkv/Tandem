@@ -9,7 +9,8 @@
 
 The SmolLM cache is assumed to exist already (that is the reuse case), so its prefill is reported but not counted.
 A translated condition with lead share p costs: Qwen prefill of the first p of the passage, the map on the rest,
-building the cache, and the question pass. Native (p = 1) is one Qwen prefill of passage and question. Each time
+building the cache, and the question pass. `translated` uses the float32 training map over the whole prefix;
+`fused` uses fast.FastMap on the rest only, and the row reports its error and first-token KL against the reference. Native (p = 1) is one Qwen prefill of passage and question. Each time
 is the median of several CUDA-synchronized runs after warmup. Passages are RACE articles joined to length.
 
   ttft.py --out DIR   -> DIR/ttft-<time>.json
@@ -27,7 +28,8 @@ from huggingface_hub import hf_hub_download
 import harness
 from conditions import Prepared, translated
 from data import Case
-from mapper import capture
+from fast import FastMap, fast_cache
+from mapper import capture, target_embeddings
 from mcq import TASKS
 
 
@@ -66,27 +68,41 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     h = harness.Harness('cuda', torch.bfloat16)
     build = translated(args.checkpoint)
+    fast = FastMap(h.checkpoints[args.checkpoint], h.normalization, h.smol.config.num_key_value_heads)
     rows = []
     for length in args.lengths:
         text = f'Passage:\n{passage(h, length)}\n\nQuestion: What is the passage mainly about?\nAnswer:'
         p = Prepared(h, Case(f'ttft-{length}', text, 'What is the passage mainly about?'))
         ids, n = p.target_ids, len(p.target_ids)
+        embeddings = target_embeddings(h.qwen, ids)
         row = {'length': n, 'source_tokens': len(p.source_ids), 'suffix_tokens': len(p.suffix)}
         row['source_prefill_ms'] = timed(lambda: capture(h.smol, p.source_ids), args.repeats)
         row['native_ms'] = timed(lambda: h.forward(ids + p.suffix), args.repeats)
         for lead in args.leads:
             count = round(lead * n)
 
-            def step():
+            def reference():  # The training-time float32 map over the whole prefix: an upper bound with a lead.
                 if count:
                     h.forward(ids[:count])
-                h.forward(p.suffix, h.cache(build(h, p)))  # The map runs on the whole prefix: an upper bound.
-            row[f'translated{round(lead * 100)}_ms'] = timed(step, args.repeats)
+                h.forward(p.suffix, h.cache(build(h, p)))
+
+            def fused():  # Native lead prefill, then the fused map on the rest only.
+                cache = h.forward(ids[:count]).past_key_values if count else None
+                h.forward(p.suffix, fast_cache(h.qwen, fast(p.source, p.overlap, embeddings, count), cache))
+            row[f'translated{round(lead * 100)}_ms'] = timed(reference, args.repeats)
+            row[f'fused{round(lead * 100)}_ms'] = timed(fused, args.repeats)
         row['map_ms'] = timed(lambda: build(h, p), args.repeats)
+        row['fused_map_ms'] = timed(lambda: fast(p.source, p.overlap, embeddings), args.repeats)
+        reference_features, fused_features = build(h, p).float(), fast(p.source, p.overlap, embeddings).float()
+        row['fused_relative_error'] = ((fused_features - reference_features).norm() / reference_features.norm()).item()
+        logits = [h.forward(p.suffix, c).logits[0, -1].float().log_softmax(-1) for c in
+                  (h.cache(build(h, p)), fast_cache(h.qwen, fast(p.source, p.overlap, embeddings)))]
+        row['fused_kl'] = (logits[0].exp() * (logits[0] - logits[1])).sum().item()
+        row['fused_same_top1'] = bool(logits[0].argmax() == logits[1].argmax())
         print(json.dumps(row), flush=True)
         rows.append(row)
     out = args.out / f'ttft-{time.strftime("%Y%m%d-%H%M%S")}.json'
-    out.write_text(json.dumps({'checkpoint': args.checkpoint, 'dtype': 'bfloat16 models, float32 map', 'rows': rows}, indent=2))
+    out.write_text(json.dumps({'checkpoint': args.checkpoint, 'dtype': 'bfloat16 models; reference map float32, fused map bfloat16', 'rows': rows}, indent=2))
     print(out)
 
 
