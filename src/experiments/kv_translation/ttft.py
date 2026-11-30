@@ -65,12 +65,6 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     h = harness.Harness('cuda', torch.bfloat16)
-    for checkpoint in h.checkpoints.values():  # The maps were trained in float32; run them in bf16 like the models.
-        for k, v in checkpoint.items():
-            if torch.is_tensor(v) and v.is_floating_point():
-                checkpoint[k] = v.to(torch.bfloat16)
-    h.normalization = {k: v.to(torch.bfloat16) if torch.is_tensor(v) and v.is_floating_point() else v
-                       for k, v in h.normalization.items()}
     build = translated(args.checkpoint)
     rows = []
     for length in args.lengths:
@@ -92,7 +86,7 @@ def main():
         print(json.dumps(row), flush=True)
         rows.append(row)
     out = args.out / f'ttft-{time.strftime("%Y%m%d-%H%M%S")}.json'
-    out.write_text(json.dumps({'checkpoint': args.checkpoint, 'dtype': 'bfloat16', 'rows': rows}, indent=2))
+    out.write_text(json.dumps({'checkpoint': args.checkpoint, 'dtype': 'bfloat16 models, float32 map', 'rows': rows}, indent=2))
     print(out)
 
 
