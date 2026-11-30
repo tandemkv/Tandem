@@ -65,8 +65,14 @@ LARGE = {  # TANDEM_PAIR=large: the scale check. Its normalization and maps come
         'smol': ('HuggingFaceTB/SmolLM2-1.7B-Instruct', '31b70e2e869a7173562077fd711b654946d38674'),
         'qwen': ('Qwen/Qwen2.5-1.5B-Instruct', '989aa7980e4cf806f80c7fef2b1adb7bc71aa306'),
     },
-    'normalization': None,
-    'checkpoints': {},
+    'normalization': ('experiments/ridgelarge-20261130-100002/normalization.pt',
+                      'e5652328073a403db1421b89b714ae7fd111043f7d963a2087a3bcaccfb91e6c',
+                      '3ea32599223538a3b6c580bc91e64544a19a122a'),
+    'checkpoints': {
+        'large_ridge': ('experiments/ridgelarge-20261130-100002/ridge.pt',  # ridge_fit.py, 4000 prompts
+                        '75e0838f5e5a1d92a15bfa550782546a3e0ff4f3f494304562c63dc09b7db60c',
+                        '3ea32599223538a3b6c580bc91e64544a19a122a'),
+    },
 }
 PAIR = os.environ.get('TANDEM_PAIR', 'small')
 if PAIR == 'large':
