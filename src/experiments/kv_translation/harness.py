@@ -72,6 +72,9 @@ LARGE = {  # TANDEM_PAIR=large: the scale check. Its normalization and maps come
         'large_ridge': ('experiments/ridgelarge-20261130-100002/ridge.pt',  # ridge_fit.py, 4000 prompts
                         '75e0838f5e5a1d92a15bfa550782546a3e0ff4f3f494304562c63dc09b7db60c',
                         '3ea32599223538a3b6c580bc91e64544a19a122a'),
+        'large1': ('experiments/large1-20261130-104529/output-3200.pt',  # large_ridge + KL behind a native lead
+                   '7f41dd8add32104cdad5de2c3f8c46a2387ca7af47ecf8a022462e2db6d39bd2',
+                   '461e46ddabad13513d098a1ab0d286d719f8bf25'),
     },
 }
 PAIR = os.environ.get('TANDEM_PAIR', 'small')

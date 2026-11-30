@@ -184,6 +184,8 @@ CONDITIONS = {
     'oracle_hsentence_output5c3': column_oracle('output5c3', 'hsentence'),
     'hidden3': translated('hidden3'),
     'large_ridge': translated('large_ridge'),
+    'large1': translated('large1'),
+    **{f'oracle_h{name}_large1': column_oracle('large1', f'h{name}') for name in ('snap25', 'snap50', 'sentence')},
     **{f'oracle_h{name}_{n}': column_oracle(n, f'h{name}') for name in ('snap25', 'snap50', 'sentence')
        for n in ('hidden3', 'output5c3') if (name, n) != ('sentence', 'output5c3')},
     'header5_output3': native_header('output3', 5),
