@@ -36,8 +36,12 @@ def translated(name):
                                            prepared.target_ids, harness.normalization,
                                            harness.smol.config.num_key_value_heads, header)
         embeddings = target_embeddings(harness.qwen, prepared.target_ids) if 'mix_emb' in checkpoint else None
-        return translate(prepared.source, prepared.alignment_for(checkpoint), checkpoint,
-                         harness.normalization, harness.smol.config.num_key_value_heads, embeddings)
+        features = translate(prepared.source, prepared.alignment_for(checkpoint), checkpoint,
+                             harness.normalization, harness.smol.config.num_key_value_heads, embeddings)
+        if checkpoint.get('lead'):  # Trained behind Qwen's own header line, so it runs behind it too.
+            header = len(prepared.target_ids) - len(body_tokens(harness, prepared))
+            features[:header] = capture(harness.qwen, prepared.target_ids[:header]).to(features)
+        return features
     return build
 
 

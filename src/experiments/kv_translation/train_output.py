@@ -53,7 +53,7 @@ class Example:
     """Source K/V and native log-probabilities over the question and native answer for one prompt."""
 
     @torch.no_grad()
-    def __init__(self, h, case, device, header=0, answer_only=False, readout=False, skew=False, split=0):
+    def __init__(self, h, case, device, header=0, answer_only=False, readout=False, skew=False, split=0, lead=False):
         p = Prepared(h, case)
         native, _ = h.generate(p.target_ids + p.suffix)
         self.ids = p.suffix + native['tokens'][:-1]
@@ -61,7 +61,11 @@ class Example:
         self.gold = case.gold
         self.alignments = {'align': p.alignment, 'overlap': p.overlap}
         self.target = p.target_ids
-        self.fixed = len(p.target_ids) - len(body_tokens(h, p)) + split  # Native prefix tokens for a hidden map.
+        body = len(body_tokens(h, p))
+        split = round(split * body) if isinstance(split, float) else split  # A share of the body, or a token count.
+        self.fixed = len(p.target_ids) - body + split  # Native prefix tokens: the header line, then the split.
+        # A linear map with a native lead keeps Qwen's own K/V for the first `fixed` tokens.
+        self.lead = capture(h.qwen, p.target_ids[:self.fixed]).to(device) if lead else None
         self.answer = len(p.suffix) - 1  # The first teacher position that predicts an answer token.
         teacher = logits(h, p.target_ids + self.ids)[-len(self.ids):].float().log_softmax(-1)
         if answer_only:  # Keep the positions that predict the answer, from the last question token on.
@@ -103,8 +107,11 @@ def features_for(h, example, mapping, source):
     if 'hidden' in mapping:
         return hidden.translate_hidden(h.qwen, mapping['hidden'], source, example.alignments['overlap'], example.target,
                                        h.normalization, h.smol.config.num_key_value_heads, example.fixed)
-    return translate(source, example.alignments[mapping.get('pooling', 'align')], mapping, h.normalization,
-                     h.smol.config.num_key_value_heads, embed(h, example, mapping))
+    features = translate(source, example.alignments[mapping.get('pooling', 'align')], mapping, h.normalization,
+                         h.smol.config.num_key_value_heads, embed(h, example, mapping))
+    if example.lead is not None:  # Causality makes Qwen's own lead exact; the map fits the rest behind it.
+        features = torch.cat((example.lead.to(features), features[len(example.lead):]))
+    return features
 
 
 def embed(h, example, mapping):
@@ -173,7 +180,10 @@ def main():
     parser.add_argument('--embed', action='store_true', help='Let the mixing residual read the target token embedding')
     parser.add_argument('--hidden', type=Path, help='Train a hidden-state translator from this stage-1 checkpoint')
     parser.add_argument('--split', type=float, default=0.0,
-                        help='Hidden map: share of prompts with 16, 32 or 48 extra native body tokens')
+                        help='Share of prompts with extra native body tokens: 16, 32 or 48, or --lead-shares of the body')
+    parser.add_argument('--lead', action='store_true',
+                        help='Linear map: keep native K/V for the header line (and any split), as hidden maps do')
+    parser.add_argument('--lead-shares', type=float, nargs='+', help='Split as these shares of the body, e.g. 0.15 0.25 0.5')
     parser.add_argument('--lr', type=float, default=1e-5)
     parser.add_argument('--every', type=int, default=500, help='Validate and save this often')
     parser.add_argument('--validation', type=int, default=VALIDATION)
@@ -242,11 +252,11 @@ def main():
         fit = [draw() for _ in range(args.steps)]
     else:
         fit = fit[args.offset:args.offset + args.steps]
-    held = [Example(h, case, 'cpu', args.header, args.answer_only) for case in held[:args.validation]]
+    held = [Example(h, case, 'cpu', args.header, args.answer_only, lead=args.lead) for case in held[:args.validation]]
     probes = []
     for case in bridge_train_cases(flipped=args.flipped_probes)[-args.probes:] if args.probes else []:
         try:
-            probes.append(Example(h, case, 'cpu', skew=True))
+            probes.append(Example(h, case, 'cpu', skew=True, lead=args.lead))
         except ValueError:
             pass
     log = (args.out / 'log.jsonl').open('a')
@@ -273,8 +283,10 @@ def main():
     splits = random.Random(20261129)
     for step, case in enumerate(fit, 1):
         try:
-            split = splits.choice((16, 32, 48)) if args.hidden and splits.random() < args.split else 0
-            example = Example(h, case, h.device, args.header, args.answer_only, args.readout > 0, args.skew, split)
+            sizes = tuple(args.lead_shares) if args.lead_shares else (16, 32, 48)
+            split = splits.choice(sizes) if (args.hidden or args.lead) and splits.random() < args.split else 0
+            example = Example(h, case, h.device, args.header, args.answer_only, args.readout > 0, args.skew, split,
+                              args.lead)
         except ValueError as error:  # The prompt has no clean shared split for both tokenizers.
             print(f'skip {case.id}: {error}', flush=True)
             continue
@@ -294,7 +306,7 @@ def main():
                 tensors = ({'kind': 'hidden', 'state': {k: v.detach().cpu() for k, v in mapping['hidden'].state_dict().items()}}
                            if 'hidden' in mapping else {k: v.detach().cpu() for k, v in mapping.items() if torch.is_tensor(v)})
                 state = tensors | {
-                            'coupled': coupled, 'pooling': mapping.get('pooling', 'overlap'), 'split': args.split, 'skew': args.skew, 'bridge': args.bridge,
+                            'lead': args.lead, 'lead_shares': args.lead_shares, 'coupled': coupled, 'pooling': mapping.get('pooling', 'overlap'), 'split': args.split, 'skew': args.skew, 'bridge': args.bridge,
                             'accum': args.accum, 'warmup': args.warmup, 'cosine': args.cosine, 'mix_lr': args.mix_lr, 'mlp_lr': args.mlp_lr, 'start': args.start,
                             'offset': args.offset, 'header': args.header, 'answer_only': args.answer_only, 'readout': args.readout, 'steps': step, 'commit': git_commit(), 'lr': args.lr, 'validation': current}
                 if probes:  # Keep every checkpoint: the probe and the validation KL can disagree.
