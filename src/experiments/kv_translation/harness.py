@@ -55,6 +55,9 @@ CHECKPOINTS = {  # name: (dataset path, sha256, dataset revision)
     'output5c3': ('experiments/output5c3-20261127-190556/output.pt',  # output5c2 + target token embedding
              '030e75646c341087b0260cb076a45af67b276a60ffe67529deac3f1f19fe83dd',
              '81bb59ee588ad40b446a9a0b0b51e2331f25a112'),
+    'hidden3': ('experiments/hidden3-20261129-191946/avg800_1600.pt',  # hidden-state map, stage-2 steps 800+1600 averaged
+                '7eaf619dfc62f4af4499984d21d21bd4e4958f721412d5f533fd1db39f8ddf6e',
+                '0070823eaf4a1b96a9a9a1a6a62a3737fe13ebb0'),
 }
 MAX_NEW_TOKENS = 32
 
