@@ -31,7 +31,8 @@ import torch
 
 import harness
 from conditions import Prepared
-from data import bridge_train_cases
+from data import bridge_train_cases, wiki_cases
+from mcq import items
 import hidden
 from mapper import capture, target_embeddings, to_cache, translate
 from refresh import body_tokens
@@ -172,6 +173,9 @@ def main():
     parser.add_argument('--bridge', type=float, default=0.0, help='Share of prompts in the bridge format')
     parser.add_argument('--flipped', type=float, default=0.0,
                         help='Share of prompts in the flipped bridge format (answer passage translated)')
+    parser.add_argument('--squad', type=float, default=0.0, help='Share of SQuAD train prompts')
+    parser.add_argument('--race', type=float, default=0.0, help='Share of RACE-high train prompts')
+    parser.add_argument('--wiki', type=float, default=0.0, help='Share of WikiText-103 continuation prompts')
     parser.add_argument('--flipped-probes', action='store_true', help='Probe on held-out flipped bridge prompts')
     parser.add_argument('--accum', type=int, default=1, help='Prompts per optimizer step')
     parser.add_argument('--warmup', type=int, default=0, help='Optimizer steps of linear learning-rate warmup')
@@ -250,13 +254,22 @@ def main():
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, scale)
     fit, held = train_cases()
     if args.bridge or args.flipped:  # A fixed mix of bridge, flipped bridge, and full-context prompts.
-        bridge = iter(bridge_train_cases()[args.offset:-args.probes or None])
-        flipped = iter(bridge_train_cases(flipped=True)[args.offset:-args.probes or None])
+        streams = [(args.flipped, iter(bridge_train_cases(flipped=True)[args.offset:-args.probes or None])),
+                   (args.bridge, iter(bridge_train_cases()[args.offset:-args.probes or None]))]
+        if args.squad or args.race or args.wiki:  # Other genres; no offset: earlier runs never drew them.
+            need = args.steps + 1000
+            streams += [(args.squad, iter([c for c, _, _ in items('squad-train', need)]) if args.squad else None),
+                        (args.race, iter([c for c, _, _ in items('race-train', need)]) if args.race else None),
+                        (args.wiki, iter(wiki_cases(need)) if args.wiki else None)]
         plain, choose = iter(fit[args.offset:]), random.Random(20261127)
 
         def draw():
-            u = choose.random()
-            return next(flipped) if u < args.flipped else next(bridge) if u < args.flipped + args.bridge else next(plain)
+            u, edge = choose.random(), 0.0
+            for share, stream in streams:
+                edge += share
+                if u < edge:
+                    return next(stream)
+            return next(plain)
         fit = [draw() for _ in range(args.steps)]
     else:
         fit = fit[args.offset:args.offset + args.steps]
@@ -317,7 +330,7 @@ def main():
                 tensors = ({'kind': 'hidden', 'state': {k: v.detach().cpu() for k, v in mapping['hidden'].state_dict().items()}}
                            if 'hidden' in mapping else {k: v.detach().cpu() for k, v in mapping.items() if torch.is_tensor(v)})
                 state = tensors | {
-                            'lead': args.lead, 'lead_shares': args.lead_shares, 'coupled': coupled, 'pooling': mapping.get('pooling', 'overlap'), 'split': args.split, 'skew': args.skew, 'bridge': args.bridge,
+                            'lead': args.lead, 'lead_shares': args.lead_shares, 'coupled': coupled, 'pooling': mapping.get('pooling', 'overlap'), 'split': args.split, 'skew': args.skew, 'bridge': args.bridge, 'squad': args.squad, 'race': args.race, 'wiki': args.wiki,
                             'accum': args.accum, 'warmup': args.warmup, 'cosine': args.cosine, 'mix_lr': args.mix_lr, 'mlp_lr': args.mlp_lr, 'start': args.start,
                             'offset': args.offset, 'header': args.header, 'answer_only': args.answer_only, 'readout': args.readout, 'steps': step, 'commit': git_commit(), 'lr': args.lr, 'validation': current}
                 if probes:  # Keep every checkpoint: the probe and the validation KL can disagree.

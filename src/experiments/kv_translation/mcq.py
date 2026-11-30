@@ -40,6 +40,9 @@ TASKS = {  # name: (dataset, revision, file)
     'quality': ('emozilla/quality', '7142df0407e16a99e5cda9188edc7db01e8c151a',
                 'data/validation-00000-of-00001-77baeb9538209706.parquet'),
     'squad': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/validation-00000-of-00001.parquet'),
+    # Train splits, for training prompts only.
+    'race-train': ('ehovy/race', '2fec9fd81f1dc971569a9b729c43f2f0e6436637', 'high/train-00000-of-00001.parquet'),
+    'squad-train': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/train-00000-of-00001.parquet'),
 }
 LETTERS = 'ABCD'
 
@@ -49,20 +52,20 @@ def items(task, count, seed=20261129):
     repo, revision, path = TASKS[task]
     rows = pq.read_table(hf_hub_download(repo, path, repo_type='dataset', revision=revision)).to_pylist()
     random.Random(seed).shuffle(rows)
-    out = []
+    out, kind = [], task.removesuffix('-train')
     for i, row in enumerate(rows[:count]):
-        if task == 'squad':  # Extractive: generated, scored by exact match and token F1 against the gold spans.
+        if kind == 'squad':  # Extractive: generated, scored by exact match and token F1 against the gold spans.
             prompt = (f"Passage:\n{row['context'].strip()}\n\nQuestion: {row['question'].strip()}\n"
                       "Answer with a short phrase from the passage.\nAnswer:")
             out.append((Case(f'{task}-{i}', prompt, row['question']), None, list(row['answers']['text'])))
             continue
-        if task == 'boolq':
+        if kind == 'boolq':
             passage, labels, gold = row['passage'], [' yes', ' no'], 0 if row['answer'] in (True, 'True') else 1
             choices = 'Answer yes or no.'
         else:
             options = ast.literal_eval(row['options']) if isinstance(row['options'], str) else row['options']
             passage, labels = row['article'], [f' {LETTERS[j]}' for j in range(len(options))]
-            gold = LETTERS.index(row['answer']) if task == 'race' else int(row['answer'])
+            gold = LETTERS.index(row['answer']) if kind == 'race' else int(row['answer'])
             choices = '\n'.join(f'{LETTERS[j]}. {o}' for j, o in enumerate(options))
         prompt = f"Passage:\n{passage.strip()}\n\nQuestion: {row['question'].strip()}\n{choices}\nAnswer:"
         out.append((Case(f'{task}-{i}', prompt, row['question']), labels, gold))
