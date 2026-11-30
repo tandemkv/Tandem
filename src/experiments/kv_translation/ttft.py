@@ -63,10 +63,25 @@ def main():
     parser.add_argument('--leads', type=float, nargs='+', default=[0.0, 0.25, 0.5])
     parser.add_argument('--checkpoint', default='output5c3')
     parser.add_argument('--repeats', type=int, default=10)
+    parser.add_argument('--random-mix', type=int, default=0,
+                        help='Time the mixing residual of this width (with shared projection and embedding) on random '
+                             'weights: speed does not depend on the weights')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     h = harness.Harness('cuda', torch.bfloat16)
+    if args.random_mix:
+        checkpoint, config, width = h.checkpoints[args.checkpoint], h.smol.config, args.random_mix
+        read = torch.arange(3, config.num_hidden_layers, 4)
+        per_layer = 2 * config.num_key_value_heads * (config.hidden_size // config.num_attention_heads)
+        layers, out = h.qwen.config.num_hidden_layers, checkpoint['weights'].shape[-1] * 2
+        g = torch.Generator().manual_seed(0)
+        random = {'mix_layers': read, 'mix_proj': torch.randn(len(read), per_layer, width, generator=g) / per_layer ** 0.5,
+                  'mix_down': torch.randn(layers, len(read) * width, width, generator=g) / (len(read) * width) ** 0.5,
+                  'mix_conv': torch.randn(layers, width, 5, generator=g) * 0.1,
+                  'mix_up': torch.randn(layers, width, out, generator=g) * 0.01,
+                  'mix_emb': torch.randn(layers, h.qwen.config.hidden_size, width, generator=g) * 0.01}
+        checkpoint |= {k: v.to(checkpoint['weights'].device) for k, v in random.items()}
     build = translated(args.checkpoint)
     fast = FastMap(h.checkpoints[args.checkpoint], h.normalization, h.smol.config.num_key_value_heads)
     rows = []
