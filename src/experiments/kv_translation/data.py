@@ -81,15 +81,15 @@ def bridge_cases(seed=20261119, flipped=False):
     return cases
 
 
-def bridge_train_cases(seed=20261127):
+def bridge_train_cases(seed=20261127, flipped=False):
     """HotpotQA train bridge questions in the bridge format, for training only.
 
     Skips questions whose supporting documents appear in any validation bridge case or the pinned test
-    split, so no evaluated passage is trained on.
+    split, so no evaluated passage is trained on. flipped puts the answer passage in the translated prefix.
     """
     held = {document_key(t) for case in bridge_cases() for t in support_titles(case)}
     held |= {doc for row in split_rows('test') for doc in row.get('documents', [])}
-    cases = [bridge_case(row) for row in hotpot_rows(HOTPOT_TRAIN)
+    cases = [bridge_case(row, flipped) for row in hotpot_rows(HOTPOT_TRAIN)
              if not {document_key(t) for t in row['supporting_facts']['title']} & held]
     cases = [case for case in cases if case]
     random.Random(seed).shuffle(cases)

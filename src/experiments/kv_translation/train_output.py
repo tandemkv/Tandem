@@ -58,6 +58,7 @@ class Example:
         native, _ = h.generate(p.target_ids + p.suffix)
         self.ids = p.suffix + native['tokens'][:-1]
         self.native = native['answer']
+        self.gold = case.gold
         self.alignments = {'align': p.alignment, 'overlap': p.overlap}
         self.target = p.target_ids
         self.fixed = len(p.target_ids) - len(body_tokens(h, p)) + split  # Native prefix tokens for a hidden map.
@@ -113,7 +114,7 @@ def embed(h, example, mapping):
 @torch.no_grad()
 def probe(h, probes, mapping):
     """Greedy entity match with native, and top-1 on answer positions that depend on passage 1 (w >= 1.5)."""
-    matched, hits, total = 0, 0, 0
+    matched, hits, total, kept, known = 0, 0, 0, 0, 0
     for example in probes:
         source, teacher = (t.to(h.device) for t in example.tensors)
         features = features_for(h, example, mapping, source)
@@ -123,7 +124,10 @@ def probe(h, probes, mapping):
         total += needed.sum().item()
         answer, _ = h.generate(example.ids[:example.answer + 1], to_cache(h.qwen, features))
         matched += entities(answer['answer']) == entities(example.native)
-    return matched / len(probes), hits / max(total, 1)
+        if example.gold and example.gold.lower() in example.native.lower():  # Facts native Qwen gets right.
+            known += 1
+            kept += example.gold.lower() in answer['answer'].lower()
+    return matched / len(probes), hits / max(total, 1), kept / max(known, 1)
 
 
 def loss(h, example, mapping, readout=0.0, skew=False):
@@ -157,6 +161,9 @@ def main():
     parser.add_argument('--pooling', choices=('align', 'overlap'), help='Source pooling; default: the start map\'s')
     parser.add_argument('--skew', action='store_true', help='Mode-seeking, prefix-weighted answer loss')
     parser.add_argument('--bridge', type=float, default=0.0, help='Share of prompts in the bridge format')
+    parser.add_argument('--flipped', type=float, default=0.0,
+                        help='Share of prompts in the flipped bridge format (answer passage translated)')
+    parser.add_argument('--flipped-probes', action='store_true', help='Probe on held-out flipped bridge prompts')
     parser.add_argument('--accum', type=int, default=1, help='Prompts per optimizer step')
     parser.add_argument('--warmup', type=int, default=0, help='Optimizer steps of linear learning-rate warmup')
     parser.add_argument('--cosine', type=float, default=0.0, help='After warmup, decay each lr to this share of it')
@@ -224,15 +231,20 @@ def main():
 
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, scale)
     fit, held = train_cases()
-    if args.bridge:  # A fixed mix: each prompt is a bridge prompt with probability --bridge.
-        bridge, plain = iter(bridge_train_cases()[args.offset:-args.probes or None]), iter(fit[args.offset:])
-        choose = random.Random(20261127)
-        fit = [next(bridge) if choose.random() < args.bridge else next(plain) for _ in range(args.steps)]
+    if args.bridge or args.flipped:  # A fixed mix of bridge, flipped bridge, and full-context prompts.
+        bridge = iter(bridge_train_cases()[args.offset:-args.probes or None])
+        flipped = iter(bridge_train_cases(flipped=True)[args.offset:-args.probes or None])
+        plain, choose = iter(fit[args.offset:]), random.Random(20261127)
+
+        def draw():
+            u = choose.random()
+            return next(flipped) if u < args.flipped else next(bridge) if u < args.flipped + args.bridge else next(plain)
+        fit = [draw() for _ in range(args.steps)]
     else:
         fit = fit[args.offset:args.offset + args.steps]
     held = [Example(h, case, 'cpu', args.header, args.answer_only) for case in held[:args.validation]]
     probes = []
-    for case in bridge_train_cases()[-args.probes:] if args.probes else []:
+    for case in bridge_train_cases(flipped=args.flipped_probes)[-args.probes:] if args.probes else []:
         try:
             probes.append(Example(h, case, 'cpu', skew=True))
         except ValueError:
@@ -244,13 +256,16 @@ def main():
             value = sum(loss(h, e, mapping).item() for e in held) / len(held)
         record = {'step': step, 'validation': value, 'time': time.time()}
         if probes:
-            record['probe_entities'], record['probe_p1_top1'] = probe(h, probes, mapping)
+            record['probe_entities'], record['probe_p1_top1'], record['probe_gold_kept'] = probe(h, probes, mapping)
         log.write(json.dumps(record) + '\n')
         log.flush()
         print(f'step {step} validation output KL {value:.4f}' + (
-            f" probe entities {record['probe_entities']:.3f} p1 top1 {record['probe_p1_top1']:.3f}" if probes else ''),
+            f" probe entities {record['probe_entities']:.3f} p1 top1 {record['probe_p1_top1']:.3f}"
+            f" gold kept {record['probe_gold_kept']:.3f}" if probes else ''),
             flush=True)
-        return -record['probe_entities'] if probes else value
+        if probes:  # Flipped probes pick checkpoints by facts kept; bridge probes by entity match.
+            return -record['probe_gold_kept'] if args.flipped_probes else -record['probe_entities']
+        return value
 
     best = validate(0)
     running = []
