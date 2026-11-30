@@ -138,8 +138,10 @@ def mix(source, indices, checkpoint, source_mean, source_std, source_heads, shap
     token itself, SiLU, and a projection to that layer's K and V change in normalized target units.
     """
     x = (source[indices.clamp(min=0)].float() - source_mean) / source_std
-    x = x.unflatten(-2, (-1, source_heads))[:, :, checkpoint['mix_layers']].flatten(1)
-    x = x * (indices >= 0)[:, None]
+    x = x.unflatten(-2, (-1, source_heads))[:, :, checkpoint['mix_layers']]
+    if 'mix_proj' in checkpoint:  # Shared per source layer: its [K; V] to a small width, before the per-layer bottleneck.
+        x = torch.einsum('tli,lip->tlp', x.transpose(1, 2).flatten(2), checkpoint['mix_proj'])
+    x = x.flatten(1) * (indices >= 0)[:, None]
     z = torch.einsum('ti,lio->lot', x, checkpoint['mix_down'])  # [target layer, width, token]
     if 'mix_emb' in checkpoint:  # The target token's own embedding, unit RMS: its exact lexical identity.
         e = embeddings.float()

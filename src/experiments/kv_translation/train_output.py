@@ -177,6 +177,8 @@ def main():
     parser.add_argument('--probes', type=int, default=0, help='Held-out bridge prompts for greedy checks')
     parser.add_argument('--mix', type=int, default=0, help='Add a cross-token K/V residual with this bottleneck width')
     parser.add_argument('--mix-lr', type=float, default=3e-5)
+    parser.add_argument('--mix-proj', type=int, default=0,
+                        help='Project each source layer\'s K and V to this width first, shared by all target layers')
     parser.add_argument('--embed', action='store_true', help='Let the mixing residual read the target token embedding')
     parser.add_argument('--hidden', type=Path, help='Train a hidden-state translator from this stage-1 checkpoint')
     parser.add_argument('--split', type=float, default=0.0,
@@ -209,19 +211,23 @@ def main():
     if 'mix_down' in start or args.mix:  # Zero up weights: the residual map starts as the start map.
         width = start['mix_down'].shape[-1] if 'mix_down' in start else args.mix
         layers_read = torch.arange(3, h.smol.config.num_hidden_layers, 4)  # 8 evenly spaced SmolLM layers.
-        inputs = 2 * len(layers_read) * h.smol.config.num_key_value_heads * (
-            h.smol.config.hidden_size // h.smol.config.num_attention_heads)
+        per_layer = 2 * h.smol.config.num_key_value_heads * (h.smol.config.hidden_size // h.smol.config.num_attention_heads)
+        proj = start['mix_proj'].shape[-1] if 'mix_proj' in start else args.mix_proj
+        inputs = len(layers_read) * (proj or per_layer)
         target = h.qwen.config.num_hidden_layers
         fresh = {'mix_layers': layers_read,
                  'mix_down': torch.randn(target, inputs, width, generator=torch.Generator().manual_seed(0)) / inputs ** 0.5,
                  'mix_conv': torch.zeros(target, width, 5),
                  'mix_up': torch.zeros(target, width, weights.shape[-1] * 2)}
+        if proj:
+            fresh['mix_proj'] = torch.randn(len(layers_read), per_layer, proj,
+                                            generator=torch.Generator().manual_seed(1)) / per_layer ** 0.5
         if args.embed or 'mix_emb' in start:  # Zero-init: adds nothing until trained.
             fresh['mix_emb'] = torch.zeros(target, h.qwen.config.hidden_size, width)
         for name, value in fresh.items():
             value = start[name].clone() if name in start else value
             mapping[name] = value.to(weights.device) if name == 'mix_layers' else torch.nn.Parameter(value.to(weights))
-        groups.append({'params': [mapping[k] for k in ('mix_down', 'mix_conv', 'mix_up', 'mix_emb') if k in mapping],
+        groups.append({'params': [mapping[k] for k in ('mix_proj', 'mix_down', 'mix_conv', 'mix_up', 'mix_emb') if k in mapping],
                        'lr': args.mix_lr})
     if args.hidden:  # A hidden-state translator replaces the linear map; --start only names the lineage.
         stage1 = torch.load(args.hidden, map_location=h.device, weights_only=True)

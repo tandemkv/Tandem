@@ -32,8 +32,16 @@ class FastMap:
             m = n['source_mean'].unflatten(-2, (-1, source_heads))[:, mix_layers].flatten()
             s = n['source_std'].unflatten(-2, (-1, source_heads))[:, mix_layers].flatten()
             down = checkpoint['mix_down'].float()
-            self.mix_layers = mix_layers
-            self.down, self.down_bias = (down / s[None, :, None]).to(dtype), (-torch.einsum('i,lio->lo', m / s, down)).to(dtype)
+            self.mix_layers, self.proj = mix_layers, None
+            if 'mix_proj' in checkpoint:  # Fold the normalization into the shared projection instead.
+                count = len(mix_layers)
+                m, s = (v.view(2, count, -1).transpose(0, 1).flatten(1) for v in (m, s))  # [source layer, K then V]
+                proj = checkpoint['mix_proj'].float()
+                self.proj = (proj / s[..., None]).to(dtype)
+                bias = -torch.einsum('li,lip->lp', m / s, proj).flatten()
+                self.down, self.down_bias = down.to(dtype), torch.einsum('i,lio->lo', bias, down).to(dtype)
+            else:
+                self.down, self.down_bias = (down / s[None, :, None]).to(dtype), (-torch.einsum('i,lio->lo', m / s, down)).to(dtype)
             self.conv = checkpoint['mix_conv'].to(dtype)
             scale = n['target_std'].reshape(roles, layers, -1).transpose(0, 1).flatten(1)  # [layer, role then dims]
             self.up = (checkpoint['mix_up'].float() * scale[:, None, :]).to(dtype)
@@ -60,7 +68,10 @@ class FastMap:
         y = torch.einsum('trli,rlio->trlo', inputs, self.a) + self.b
         y = torch.where(valid[:, None, None, None], y, self.target_mean.view(y.shape[1:]))  # No source: the prior.
         if self.mix:
-            z = (torch.einsum('ti,lio->lot', grouped[:, :, self.mix_layers].flatten(1), self.down)
+            read = grouped[:, :, self.mix_layers]  # [token, role, source layer, heads * dim]
+            if self.proj is not None:
+                read = torch.einsum('tli,lip->tlp', read.transpose(1, 2).flatten(2), self.proj)
+            z = (torch.einsum('ti,lio->lot', read.flatten(1), self.down)
                  + self.down_bias[..., None]) * valid[None, None]
             if self.emb is not None:
                 e = embeddings[first:first + count].to(self.dtype)
