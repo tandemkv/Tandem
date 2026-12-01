@@ -17,6 +17,42 @@ def align(source_offsets, target_offsets):
     return result
 
 
+
+def overlap(source_offsets, target_offsets):
+    """Each target token's source tokens, weighted by the share of its characters each one covers."""
+    rows, first = [], 0
+    for start, end in target_offsets:
+        while first < len(source_offsets) and source_offsets[first][1] <= start:
+            first += 1
+        row, i = [], first
+        while end > start and i < len(source_offsets) and source_offsets[i][0] < end:
+            covered = min(end, source_offsets[i][1]) - max(start, source_offsets[i][0])
+            if covered > 0:
+                row.append((i, covered))
+            i += 1
+        total = sum(c for _, c in row)
+        rows.append([(i, c / total) for i, c in row])
+    return rows
+
+
+def overlap_alignment(text, tokenizers, source_count, target_count):
+    """Overlap weights for the first source_count and target_count tokens of text."""
+    offsets = {name: tok(text, add_special_tokens=False, return_offsets_mapping=True).offset_mapping
+               for name, tok in tokenizers.items()}
+    return overlap(offsets['smol'][:source_count], offsets['qwen'][:target_count])
+
+
+def pool(source, rows):
+    """Source features pooled onto target tokens by overlap weights. Tokens with no overlap get -1."""
+    pairs = [(t, i, w) for t, row in enumerate(rows) for i, w in row]
+    pooled = torch.zeros(len(rows), source[0].numel(), device=source.device)
+    if pairs:  # One weighted gather and scatter-add, built on the CPU in a single transfer.
+        t, i, w = (torch.tensor(column, device=source.device) for column in zip(*pairs))
+        pooled.index_add_(0, t, source.flatten(1)[i].float() * w.float()[:, None])
+    pooled = pooled.view(len(rows), *source.shape[1:]).to(source.dtype)
+    return pooled, [t if row else -1 for t, row in enumerate(rows)]
+
+
 def split_prompt(text, tokenizers, marker='\n\nQuestion: '):
     """Split at the last shared token boundary before the marker. The prefix is translated."""
     boundary = text.rfind(marker)
@@ -66,10 +102,12 @@ def capture(model, ids):
                         for role in (keys, values)], dim=1)
 
 
-def translate(source, alignment, checkpoint, normalization, source_heads):
+def translate(source, alignment, checkpoint, normalization, source_heads, embeddings=None):
     source_mean, source_std, target_mean, target_std = (
         normalization[k] for k in ('source_mean', 'source_std', 'target_mean', 'target_std')
     )
+    if alignment and isinstance(alignment[0], list):  # Overlap rows: pool the source onto target tokens.
+        source, alignment = pool(source, alignment)
     if any(position < -1 or position >= len(source) for position in alignment):
         raise ValueError('Alignment points outside the source cache')
     output = target_mean.expand(len(alignment), *target_mean.shape).clone()
@@ -78,10 +116,49 @@ def translate(source, alignment, checkpoint, normalization, source_heads):
     for batch in valid.split(1024):  # The map runs in float32 even when the models use bfloat16.
         x = (source[indices[batch]].float() - source_mean) / source_std
         x = x.unflatten(-2, (-1, source_heads))[:, :, checkpoint['layers']].flatten(-3)
+        if checkpoint.get('coupled'):  # Each of K and V reads both: its own features, then the other's.
+            x = torch.cat((x, x.flip(1)), dim=-1)
         x = torch.cat((x, torch.ones_like(x[..., :1])), dim=-1)
         y = torch.einsum('brli,rlio->brlo', x, checkpoint['weights'])
+        if 'up' in checkpoint:  # A nonlinear residual per role and layer, on top of the affine map.
+            hidden = torch.nn.functional.gelu(torch.einsum('brli,rlih->brlh', x, checkpoint['up']))
+            y = y + torch.einsum('brlh,rlho->brlo', hidden, checkpoint['down'])
         output[batch] = y.reshape(-1, *target_mean.shape) * target_std + target_mean
+    if 'mix_down' in checkpoint:
+        output = output + mix(source, indices, checkpoint, source_mean, source_std, source_heads,
+                              target_mean.shape, embeddings) * target_std
     return output.to(source.dtype)
+
+
+def mix(source, indices, checkpoint, source_mean, source_std, source_heads, shape, embeddings=None):
+    """A residual that reads K and V of several source layers at each target token and its neighbours.
+
+    `delta` is [token, target layer, K then V dims]; it returns [token, role, layer-head, dim].
+    Per target layer: a linear bottleneck, a depthwise convolution over neighbouring tokens plus the
+    token itself, SiLU, and a projection to that layer's K and V change in normalized target units.
+    """
+    x = (source[indices.clamp(min=0)].float() - source_mean) / source_std
+    x = x.unflatten(-2, (-1, source_heads))[:, :, checkpoint['mix_layers']]
+    if 'mix_proj' in checkpoint:  # Shared per source layer: its [K; V] to a small width, before the per-layer bottleneck.
+        x = torch.einsum('tli,lip->tlp', x.transpose(1, 2).flatten(2), checkpoint['mix_proj'])
+    x = x.flatten(1) * (indices >= 0)[:, None]
+    z = torch.einsum('ti,lio->lot', x, checkpoint['mix_down'])  # [target layer, width, token]
+    if 'mix_emb' in checkpoint:  # The target token's own embedding, unit RMS: its exact lexical identity.
+        e = embeddings.float()
+        z = z + torch.einsum('ti,lio->lot', e / e.pow(2).mean(-1, keepdim=True).sqrt(), checkpoint['mix_emb'])
+    layers, width, count = z.shape
+    conv = checkpoint['mix_conv']
+    mixed = torch.nn.functional.conv1d(z.reshape(1, layers * width, count), conv.reshape(layers * width, 1, -1),
+                                       padding=conv.shape[-1] // 2, groups=layers * width).view(layers, width, count)
+    delta = torch.einsum('lot,lop->tlp', torch.nn.functional.silu(mixed + z), checkpoint['mix_up'])
+    return delta.unflatten(-1, (2, -1)).transpose(1, 2).reshape(count, *shape)
+
+
+
+@torch.no_grad()
+def target_embeddings(qwen, ids):
+    """Qwen's input embeddings for its own prefix tokens."""
+    return qwen.model.embed_tokens(torch.tensor(ids, device=qwen.device))
 
 
 def to_cache(model, features):

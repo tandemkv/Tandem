@@ -10,16 +10,22 @@ JUDGE = ('Qwen/Qwen2.5-32B-Instruct', '5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd'
 PROMPT = """You check whether two responses give the same answer to a question.
 
 Rules:
-- Find the core answer each response gives to the question: the entity, number, date, place, or yes/no.
+- Find the core answer each response gives to the question: the entity, number, date, place, or yes/no \
+that answers it, wherever it sits in the sentence. Word order does not matter.
+- Take each response literally. If its answer is garbled or partly replaced by an unrelated word, do not \
+repair it to what it seems to intend. If it gives one answer and later changes it, use the first one.
 - SAME if the core answers match, even when one response is longer, adds explanation or extra facts, \
 names the answer more or less fully, or is cut off after giving it.
-- DIFFERENT if the core answers differ, or if one response never gives an answer.
+- DIFFERENT if the core answers differ, if any part of one core answer is wrong, or if one response never \
+gives an answer.
 
 Examples:
 - "Paris." vs "The capital is Paris, which is also its largest city." -> SAME
 - "Universal Pictures" vs "Universal." -> SAME
 - "Yes, both are lakes in Canada." vs "Yes." -> SAME
+- "Smith founded the firm." vs "The firm was founded by Smith." -> SAME
 - "Born in 1952." vs "He was born in 1957 in Ohio." -> DIFFERENT
+- "June 26, 2018" vs "Denver 26, 2018" -> DIFFERENT
 - "Lyon." vs "The answer is" -> DIFFERENT
 
 Question: {question}
@@ -98,7 +104,8 @@ def validation_pairs(rows):
     """Pairs with known verdicts built from native answers: (question, a, b, expected_same).
 
     SAME: the full answer versus its own first sentence. DIFFERENT: a leading yes/no flipped, or
-    else every mention of the answer entity replaced by another case's answer entity.
+    else every mention of the answer entity replaced by another case's answer entity. With gold
+    answers, only entities that overlap the gold answer count, so the replaced entity is the answer.
     """
     pairs = []
     for row, other in zip(rows, rows[1:] + rows[:1]):
@@ -111,6 +118,9 @@ def validation_pairs(rows):
             continue
         mine = answer_entity(answer, question)
         theirs = answer_entity(other['native']['answer'], other['question'])
+        gold = (row.get('gold') or '').lower()
+        if mine and gold and mine.lower() not in gold and gold not in mine.lower():
+            continue
         if mine and theirs and mine.lower() != theirs.lower():
             pairs.append((question, answer, answer.replace(mine, theirs), False))
     return pairs
