@@ -256,7 +256,7 @@ def train(args):
     optimizer = torch.optim.AdamW(hub.parameters(), lr=args.lr, weight_decay=0.01)
     total = args.steps
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: min(1.0, (n + 1) / args.warmup) * (
-        0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, n / total)))))
+        args.floor + (1 - args.floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, n / total)))))
     texts = passages(args.texts)
     held, texts = texts[:args.held], texts[args.held:]
     names = list(MODELS)
@@ -368,6 +368,7 @@ def main():
     parser.add_argument('--every', type=int, default=500)
     parser.add_argument('--warmup', type=int, default=200)
     parser.add_argument('--lr', type=float, default=3e-4)
+    parser.add_argument('--floor', type=float, default=0.1, help='Cosine decays the learning rate to this share')
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
     if args.command == 'speed':
