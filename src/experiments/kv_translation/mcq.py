@@ -50,6 +50,7 @@ TASKS = {  # name: (dataset, revision, file)
     'squad-train': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/train-00000-of-00001.parquet'),
 }
 LETTERS = 'ABCD'
+QUALITY_WORDS = 4500
 EXTRACTIVE = {  # Generated answers scored by token F1; the cue asks for a short answer.
     'squad': 'Answer with a short phrase from the passage.',
     'squad-short': 'Answer with only the exact short span from the passage, nothing else.',
@@ -62,6 +63,8 @@ def items(task, count, seed=20261129):
     repo, revision, path = TASKS[task]
     rows = pq.read_table(hf_hub_download(repo, path, repo_type='dataset', revision=revision)).to_pylist()
     random.Random(seed).shuffle(rows)
+    if task == 'quality':  # Articles up to about 6k tokens: longer ones overflow a GPU in float32.
+        rows = [row for row in rows if len(row['article'].split()) <= QUALITY_WORDS]
     out, kind = [], task.removesuffix('-train')
     for i, row in enumerate(rows[:count]):
         if kind in EXTRACTIVE:  # Generated, scored by exact match and token F1 against the gold spans.
