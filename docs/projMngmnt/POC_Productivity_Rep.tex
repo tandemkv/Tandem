@@ -192,9 +192,9 @@ counts once for each assignee.
 
 The workflow
 \href{https://github.com/tandemkv/Tandem/blob/main/.github/workflows/latex-pages.yml}
-{\texttt{latex-pages.yml}} rebuilds every changed document on each push,
-commits the PDFs to \texttt{pdfs/}, and publishes them to the project's GitHub
-Pages site.
+{\texttt{latex-pages.yml}} builds the full set of PDFs when a pull request or
+push changes documentation or build files. Builds on \texttt{main} publish the
+PDFs to the project's GitHub Pages site.
 
 The code workflow described in the Development Plan, which runs the linter and
 the unit tests on every pull request, does not exist yet. It will be added with

@@ -14,12 +14,12 @@ define COMPILE_TEX
 	cd $(dir $1) && $(PDFLATEX_CMD) $(notdir $1) || { echo "Error: pdflatex failed for $1"; exit 1; }
 endef
 
-# Define the bibtex command
-BIBTEX_CMD = [ -f $(basename $(notdir $1)).aux ] && bibtex $(basename $(notdir $1)) || echo "No bibtex references found" || { echo "Error: bibtex failed for $1"; exit 1; }
-
-# Define the compile step for bibtex
+# Run BibTeX only when LaTeX recorded a bibliography and citations.
 define COMPILE_BIBTEX
-	cd $(dir $1) && $(BIBTEX_CMD)
+	cd $(dir $1) && if grep -qF '\bibdata{' $(basename $(notdir $1)).aux && \
+		grep -qF '\citation{' $(basename $(notdir $1)).aux; then \
+		bibtex $(basename $(notdir $1)); \
+	fi
 endef
 
 # Default target: Compile all .tex files if no specific target is given
