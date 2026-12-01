@@ -117,9 +117,14 @@ class Hub(nn.Module):
             x = mlp(attention(x, keys, keep))
         return x
 
-    def forward(self, source, target, states, embeddings, last):
-        """Per-layer residual inputs [layer, N, hidden] for target tokens; last[t] = latest source token for t."""
+    def forward(self, source, target, states, embeddings, last, zero_memory=False):
+        """Per-layer residual inputs [layer, N, hidden] for target tokens; last[t] = latest source token for t.
+
+        zero_memory replaces the source memory with zeros: what the target side alone predicts.
+        """
         memory = self.memory(source, states)
+        if zero_memory:
+            memory = torch.zeros_like(memory)
         e = embeddings.to(self.latent.dtype)
         y = self.seed[target](e)[:, None] + self.latent  # [N, latent, d]
         own, own_mask = local_index(torch.arange(len(y), device=y.device), WINDOW, y.device)
@@ -195,7 +200,7 @@ def pre_rope(model, layer, x):
     return k.float(), attention.v_proj(h).view(len(x), -1, dim).float()
 
 
-def stage1_loss(pair, hub, source, target, text, limit):
+def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False):
     tokens = {m: tokenize(pair.tokenizers[m], text, limit) for m in (source, target)}
     (s_ids, s_off), (t_ids, t_off) = tokens[source], tokens[target]
     source_states = pair.states(source, s_ids)
@@ -205,7 +210,7 @@ def stage1_loss(pair, hub, source, target, text, limit):
     model = pair.models[target]
     embeddings = target_states[0][0]
     last = latest_source(s_off, t_off)
-    predicted = hub(source, target, states, embeddings, last)
+    predicted = hub(source, target, states, embeddings, last, zero_memory)
     keep = torch.tensor([o[1] > o[0] for o in t_off], device=embeddings.device)  # Skip BOS: it stays native.
     total = 0.0
     for layer in range(model.config.num_hidden_layers):
@@ -222,6 +227,8 @@ def train(args):
     pair = Pair()
     device = next(iter(pair.models.values())).device
     hub = Hub(pair.configs()).to(device)
+    if args.resume:  # Continue stage 1 from a saved hub with a fresh schedule.
+        hub.load_state_dict(torch.load(args.resume, map_location=device, weights_only=False)['state'])
     print(f'hub parameters {sum(p.numel() for p in hub.parameters()) / 1e6:.1f}M', flush=True)
     optimizer = torch.optim.AdamW(hub.parameters(), lr=args.lr, weight_decay=0.01)
     total = args.steps
@@ -233,10 +240,14 @@ def train(args):
     directions = [(names[0], names[1], 0.375), (names[1], names[0], 0.375), (names[0], names[0], 0.125), (names[1], names[1], 0.125)]
     choose, log, started = random.Random(20261201), (args.out / 'log.jsonl').open('a'), time.time()
 
-    def evaluate():
+    def evaluate(zero_memory=False):
         with torch.no_grad():
-            return {f'{s}->{t}': sum(stage1_loss(pair, hub, s, t, x, args.limit).item() for x in held) / len(held)
+            return {f'{s}->{t}': sum(stage1_loss(pair, hub, s, t, x, args.limit, zero_memory).item() for x in held) / len(held)
                     for s, t, _ in directions}
+
+    if args.ablate:  # Held error with the source memory and without it, then stop.
+        print(json.dumps({'held': evaluate(), 'held_zero_memory': evaluate(True)}), flush=True)
+        return
 
     record = {'step': 0, 'held': evaluate()}
     print(json.dumps(record), flush=True)
@@ -318,6 +329,8 @@ def speed(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('speed', 'train'))
+    parser.add_argument('--resume', type=Path, help='Start from this hub.pt')
+    parser.add_argument('--ablate', action='store_true', help='With --resume: held error with and without memory')
     parser.add_argument('--length', type=int, default=8192)
     parser.add_argument('--limit', type=int, default=2048, help='Training tokens per text')
     parser.add_argument('--texts', type=int, default=20000)

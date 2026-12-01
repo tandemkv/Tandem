@@ -60,14 +60,14 @@ def run_suffix(model, cache, suffix, generate):
 
 
 @torch.no_grad()
-def hub_cache(pair, hub, source, target, prefix):
+def hub_cache(pair, hub, source, target, prefix, zero_memory=False):
     model = pair.models[target]
     s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
     t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
     states = pair.states(source, s_ids)
     picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
-    x = hub(source, target, picks, embeddings, latest_source(s_off, t_off))
+    x = hub(source, target, picks, embeddings, latest_source(s_off, t_off), zero_memory)
     native = pair.states(target, t_ids[:1]) if t_off[0] == (0, 0) else None  # A BOS stays native.
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
@@ -105,7 +105,7 @@ def main():
     for task in args.tasks:
         cases = items(task, args.count)
         for source, target in directions:
-            key, scores, floor = f'{task} {source}->{target}', [], []
+            key, scores, floor, blind, kls = f'{task} {source}->{target}', [], [], [], []
             tokenizer, model = pair.tokenizers[target], pair.models[target]
             for case, labels, _ in cases:
                 cut = case.prompt.rfind('\n\nQuestion: ')
@@ -114,19 +114,28 @@ def main():
                 generate = labels is None
                 reference = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
                 translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix), suffix, generate)
+                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True), suffix, generate)
                 bos, _ = tokenize(tokenizer, '', 1)
                 bare = run_suffix(model, native_cache(pair, target, '') if bos else None, suffix, generate)
                 if generate:
-                    text = {k: tokenizer.decode(v) for k, v in (('ref', reference), ('hub', translated), ('bare', bare))}
-                    scores.append(squad_scores(text['hub'], [text['ref'].strip().split('\n')[0]])[1])
-                    floor.append(squad_scores(text['bare'], [text['ref'].strip().split('\n')[0]])[1])
+                    text = {k: tokenizer.decode(v) for k, v in (('ref', reference), ('hub', translated), ('bare', bare),
+                                                                 ('zero', zeroed))}
+                    first = [text['ref'].strip().split('\n')[0]]
+                    scores.append(squad_scores(text['hub'], first)[1])
+                    floor.append(squad_scores(text['bare'], first)[1])
+                    blind.append(squad_scores(text['zero'], first)[1])
                 else:
                     ids = letter_ids(tokenizer, len(labels))
                     pick = lambda logp: int(logp[ids].argmax())  # noqa: E731
                     scores.append(float(pick(translated) == pick(reference)))
                     floor.append(float(pick(bare) == pick(reference)))
+                    blind.append(float(pick(zeroed) == pick(reference)))
+                    p, q = reference[ids].log_softmax(-1), translated[ids].log_softmax(-1)
+                    kls.append((p.exp() * (p - q)).sum().item())
             results[key] = {'agreement': sum(scores) / len(scores), 'question_only': sum(floor) / len(floor),
-                            'cases': len(scores)}
+                            'zero_memory': sum(blind) / len(blind), 'cases': len(scores)}
+            if kls:
+                results[key]['choice_kl'] = sum(kls) / len(kls)
             print(key, json.dumps(results[key]), flush=True)
     args.out.write_text(json.dumps(results, indent=2))
 
