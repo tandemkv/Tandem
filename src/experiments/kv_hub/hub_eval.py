@@ -1,0 +1,135 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "torch==2.9.1", "transformers==4.57.1", "accelerate==1.9.0", "safetensors==0.6.2", "huggingface-hub==0.36.0",
+#   "sentencepiece==0.2.0", "protobuf==6.31.1", "pyarrow==21.0.0",
+# ]
+# ///
+"""Agreement with the native target model when the passage cache comes through the v2 hub (gate V2-1).
+
+For each direction source->target and task, the passage is translated through the hub (the target's BOS stays
+native) and the target reads the question and options natively. RACE and QuALITY: the chosen letter matches the
+target's own choice with a native passage cache. SQuAD short-span: first-line token F1 with the target's own
+greedy answer. Question-only (no passage) gives the floor.
+
+  hub_eval.py --hub DIR/hub.pt --count 200 --out DIR/eval.json
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+from transformers import DynamicCache
+
+from hub import Hub, Pair, latest_source, sampled_layers, tokenize
+from hub_kv import kv_from_hidden
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
+from mcq import items, squad_scores  # noqa: E402
+
+TASKS = {'race': None, 'squad-short': None, 'quality': None}
+MAX_NEW = 24
+
+
+def letter_ids(tokenizer, count):
+    """The token each model emits for ' A', ' B', ... right after 'Answer:'."""
+    base = tokenizer('Answer:', add_special_tokens=False).input_ids
+    return [tokenizer(f'Answer: {letter}', add_special_tokens=False).input_ids[len(base)] for letter in 'ABCD'[:count]]
+
+
+@torch.no_grad()
+def run_suffix(model, cache, suffix, generate):
+    """Last-position log-probs after the suffix, or a greedy answer of up to MAX_NEW tokens."""
+    start = cache.get_seq_length() if cache is not None else 0
+    pos = torch.arange(start, start + len(suffix), device=model.device)
+    out = model(input_ids=torch.tensor([suffix], device=model.device), past_key_values=cache, use_cache=True,
+                cache_position=pos, position_ids=pos[None], logits_to_keep=1)
+    if not generate:
+        return out.logits[0, -1].float().log_softmax(-1)
+    tokens, cache = [], out.past_key_values
+    for _ in range(MAX_NEW):
+        token = out.logits[0, -1].argmax().item()
+        if token == model.config.eos_token_id or (isinstance(model.config.eos_token_id, list) and token in model.config.eos_token_id):
+            break
+        tokens.append(token)
+        p = torch.tensor([cache.get_seq_length()], device=model.device)
+        out = model(input_ids=torch.tensor([[token]], device=model.device), past_key_values=cache, use_cache=True,
+                    cache_position=p, position_ids=p[None])
+    return tokens
+
+
+@torch.no_grad()
+def hub_cache(pair, hub, source, target, prefix):
+    model = pair.models[target]
+    s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
+    t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
+    states = pair.states(source, s_ids)
+    picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+    embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
+    x = hub(source, target, picks, embeddings, latest_source(s_off, t_off))
+    native = pair.states(target, t_ids[:1]) if t_off[0] == (0, 0) else None  # A BOS stays native.
+    positions = torch.arange(len(t_ids), device=model.device)
+    cache = DynamicCache(config=model.config)
+    for layer in range(model.config.num_hidden_layers):
+        h = x[layer]
+        if native is not None:
+            h = torch.cat((native[layer][0].to(h), h[1:]))
+        cache.update(*kv_from_hidden(model, layer, h, positions), layer)
+    return cache
+
+
+@torch.no_grad()
+def native_cache(pair, target, prefix):
+    model = pair.models[target]
+    ids, _ = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
+    return model(input_ids=torch.tensor([ids], device=model.device), use_cache=True).past_key_values
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--hub', type=Path, required=True)
+    parser.add_argument('--count', type=int, default=200)
+    parser.add_argument('--tasks', nargs='+', default=list(TASKS))
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    pair = Pair()
+    device = next(iter(pair.models.values())).device
+    saved = torch.load(args.hub, map_location='cpu', weights_only=False)
+    hub = Hub(saved['configs']).to(device)
+    hub.load_state_dict(saved['state'])
+    hub.eval()
+    names = list(pair.models)
+    directions = [(a, b) for a in names for b in names]
+    results = {}
+    for task in args.tasks:
+        cases = items(task, args.count)
+        for source, target in directions:
+            key, scores, floor = f'{task} {source}->{target}', [], []
+            tokenizer, model = pair.tokenizers[target], pair.models[target]
+            for case, labels, _ in cases:
+                cut = case.prompt.rfind('\n\nQuestion: ')
+                prefix, rest = case.prompt[:cut], case.prompt[cut:]
+                suffix = tokenizer(rest, add_special_tokens=False).input_ids
+                generate = labels is None
+                reference = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
+                translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix), suffix, generate)
+                bos, _ = tokenize(tokenizer, '', 1)
+                bare = run_suffix(model, native_cache(pair, target, '') if bos else None, suffix, generate)
+                if generate:
+                    text = {k: tokenizer.decode(v) for k, v in (('ref', reference), ('hub', translated), ('bare', bare))}
+                    scores.append(squad_scores(text['hub'], [text['ref'].strip().split('\n')[0]])[1])
+                    floor.append(squad_scores(text['bare'], [text['ref'].strip().split('\n')[0]])[1])
+                else:
+                    ids = letter_ids(tokenizer, len(labels))
+                    pick = lambda logp: int(logp[ids].argmax())  # noqa: E731
+                    scores.append(float(pick(translated) == pick(reference)))
+                    floor.append(float(pick(bare) == pick(reference)))
+            results[key] = {'agreement': sum(scores) / len(scores), 'question_only': sum(floor) / len(floor),
+                            'cases': len(scores)}
+            print(key, json.dumps(results[key]), flush=True)
+    args.out.write_text(json.dumps(results, indent=2))
+
+
+if __name__ == '__main__':
+    main()
