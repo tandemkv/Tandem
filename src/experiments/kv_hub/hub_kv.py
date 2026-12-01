@@ -8,7 +8,7 @@
 """Tandem v2 groundwork: K/V from per-layer residual inputs, for a hidden-state hub between two model families.
 
 kv_from_hidden applies a frozen layer's input norm, K/V projections, Qwen3's per-head key norm when present, and
-RoPE in float32, then casts to the model dtype. The check rebuilds each model's own cache from its hidden states
+RoPE as the model applies it, so a rebuilt cache matches the native one. The check rebuilds each model's own cache from its hidden states
 and compares it with the cache the model writes, plus the next-token logits after a short suffix.
 
   hub_kv.py check   -> per-model max relative error of rebuilt K/V and top-1 agreement after the suffix
@@ -48,9 +48,9 @@ def kv_from_hidden(model, layer, x, positions):
     v = attention.v_proj(h).view(len(x), -1, dim)
     if hasattr(attention, 'k_norm'):  # Qwen3 normalizes each key head before RoPE.
         k = attention.k_norm(k)
-    cos, sin = model.model.rotary_emb(k.float(), positions[None])  # float32 angles: [1, token, dim]
-    k = k.float() * cos[0, :, None] + rotate_half(k.float()) * sin[0, :, None]
-    return k.to(model.dtype).transpose(0, 1)[None], v.transpose(0, 1)[None]
+    cos, sin = model.model.rotary_emb(k, positions[None])  # In the model dtype, exactly as the model applies it.
+    k = k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]
+    return k.transpose(0, 1)[None], v.transpose(0, 1)[None]
 
 
 @torch.no_grad()
@@ -99,7 +99,7 @@ def main():
               'Spain, and the Dutch Republic. ') * 2
     suffix = '\nQuestion: In which year was the treaty signed?\nAnswer:'
     results = {name: check(name, prompt, suffix) for name in MODELS}
-    ok = all(err < 2e-2 and same for err, same in results.values())  # bfloat16 projections: ~1e-2 is exact.
+    ok = all(err < 1e-5 and same for err, same in results.values())
     print('CHECK PASSED' if ok else 'CHECK FAILED')
 
 
