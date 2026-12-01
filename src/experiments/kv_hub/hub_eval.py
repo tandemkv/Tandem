@@ -16,6 +16,7 @@ greedy answer. Question-only (no passage) gives the floor.
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -30,6 +31,13 @@ from mcq import items, squad_scores  # noqa: E402
 
 TASKS = {'race': None, 'squad-short': None, 'quality': None}
 MAX_NEW = 24
+# A sentence ends at a newline, or at a period before a space or the end, unless the period closes an initial or title.
+SENTENCE_END = re.compile(r'\n|(?<!\b[A-Z])(?<!\bSt)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bJr)(?<!\bSr)(?<!\bvs)(?<!\bMrs)\.(?=\s|$)')
+
+
+def first_sentence(text):
+    """Qwen3 states the span and keeps going on the same line, so SQuAD is also scored on the first sentence."""
+    return SENTENCE_END.split(text.strip(), maxsplit=1)[0]
 
 
 def letter_ids(tokenizer, count):
@@ -116,8 +124,9 @@ def main():
         cases = items(task, args.count)
         for source, target in directions:
             key, scores, floor, blind, kls = f'{task} {source}->{target}', [], [], [], []
+            sentence, gold_line, gold_sentence = [], [], []
             tokenizer, model = pair.tokenizers[target], pair.models[target]
-            for case, labels, _ in cases:
+            for case, labels, gold in cases:
                 cut = case.prompt.rfind('\n\nQuestion: ')
                 prefix, rest = case.prompt[:cut], case.prompt[cut:]
                 suffix = tokenizer(rest, add_special_tokens=False).input_ids
@@ -134,6 +143,9 @@ def main():
                     scores.append(squad_scores(text['hub'], first)[1])
                     floor.append(squad_scores(text['bare'], first)[1])
                     blind.append(squad_scores(text['zero'], first)[1])
+                    sentence.append(squad_scores(first_sentence(text['hub']), [first_sentence(text['ref'])])[1])
+                    gold_line.append(squad_scores(text['ref'], gold)[1])
+                    gold_sentence.append(squad_scores(first_sentence(text['ref']), gold)[1])
                 else:
                     ids = letter_ids(tokenizer, len(labels))
                     pick = lambda logp: int(logp[ids].argmax())  # noqa: E731
@@ -144,6 +156,10 @@ def main():
                     kls.append((p.exp() * (p - q)).sum().item())
             results[key] = {'agreement': sum(scores) / len(scores), 'question_only': sum(floor) / len(floor),
                             'zero_memory': sum(blind) / len(blind), 'cases': len(scores)}
+            if sentence:
+                results[key] |= {'agreement_sentence': sum(sentence) / len(sentence),
+                                 'native_gold_f1': sum(gold_line) / len(gold_line),
+                                 'native_gold_f1_sentence': sum(gold_sentence) / len(gold_sentence)}
             if kls:
                 results[key]['choice_kl'] = sum(kls) / len(kls)
             print(key, json.dumps(results[key]), flush=True)
