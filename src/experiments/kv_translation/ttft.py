@@ -132,6 +132,18 @@ def main():
                 h.forward(p.suffix, fast_cache(h.qwen, fast(p.source, plans[count], embeddings, p.overlap), cache))
             row[f'translated{round(lead * 100)}_ms'] = timed(reference, args.repeats)
             row[f'fused{round(lead * 100)}_ms'] = timed(fused, args.repeats)
+        for lead in args.leads:  # Parts of the fused time: native lead prefill and the suffix forward on a ready cache.
+            count = round(lead * n)
+            if count:
+                row[f'lead{round(lead * 100)}_ms'] = timed(lambda: h.forward(ids[:count]), args.repeats)
+            ready = fast_cache(h.qwen, fast(p.source, plans[count], embeddings, p.overlap),
+                               h.forward(ids[:count]).past_key_values if count else None)
+            length = ready.get_seq_length()
+
+            def suffix():  # The cache is cropped back after each run so every run sees the same prefix.
+                h.forward(p.suffix, ready)
+                ready.crop(length)
+            row[f'suffix{round(lead * 100)}_ms'] = timed(suffix, args.repeats)
         row['map_ms'] = timed(lambda: build(h, p), args.repeats)
         row['fused_map_ms'] = timed(lambda: fast(p.source, plans[0], embeddings, p.overlap), args.repeats)
         reference_features, fused_features = build(h, p).float(), fast(p.source, plans[0], embeddings, p.overlap).float()
