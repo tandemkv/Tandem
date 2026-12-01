@@ -22,7 +22,7 @@ from pathlib import Path
 import torch
 from transformers import DynamicCache
 
-from hub import Hub, Pair, latest_source, sampled_layers, tokenize
+from hub import Hub, Pair, alignment, latest_source, sampled_layers, tokenize
 from hub_kv import kv_from_hidden
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
@@ -67,7 +67,9 @@ def hub_cache(pair, hub, source, target, prefix, zero_memory=False):
     states = pair.states(source, s_ids)
     picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
-    x = hub(source, target, picks, embeddings, latest_source(s_off, t_off), zero_memory)
+    last = latest_source(s_off, t_off)
+    features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
+    x = hub(source, target, picks, embeddings, last, zero_memory, features)
     native = pair.states(target, t_ids[:1]) if t_off[0] == (0, 0) else None  # A BOS stays native.
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
@@ -96,7 +98,7 @@ def main():
     pair = Pair()
     device = next(iter(pair.models.values())).device
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
-    hub = Hub(saved['configs']).to(device)
+    hub = Hub(saved['configs'], align=saved.get('align', False)).to(device)
     hub.load_state_dict(saved['state'])
     hub.eval()
     names = list(pair.models)

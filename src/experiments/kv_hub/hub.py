@@ -59,13 +59,15 @@ class Attention(nn.Module):
         self.o = nn.Linear(WIDTH, WIDTH, bias=False)
         self.bias = nn.Parameter(torch.zeros(heads, keys))
 
-    def forward(self, x, memory, mask):
+    def forward(self, x, memory, mask, extra=None):
         n, qn, _ = x.shape
         h, d = self.heads, WIDTH // self.heads
         q = self.q(self.norm(x)).view(n, qn, h, d).transpose(1, 2)  # [N, H, q, d]
         k, v = self.kv(memory).chunk(2, -1)
         k, v = (t.view(n, -1, h, d).transpose(1, 2) for t in (k, v))  # [N, H, k, d]
         logits = q @ k.transpose(-1, -2) / math.sqrt(d) + self.bias[None, :, None, :]
+        if extra is not None:  # [N, H, k]: a per-key bias computed outside, such as character alignment.
+            logits = logits + extra[:, :, None, :]
         weights = logits.masked_fill(~mask[:, None, None, :], float('-inf')).softmax(-1).nan_to_num(0.0)
         return x + self.o((weights @ v).transpose(1, 2).reshape(n, qn, WIDTH))
 
@@ -87,8 +89,9 @@ def gather(states, index, mask):
 
 
 class Hub(nn.Module):
-    def __init__(self, configs, encoder_blocks=2, decoder_blocks=4):
+    def __init__(self, configs, encoder_blocks=2, decoder_blocks=4, align=False):
         super().__init__()
+        self.align = nn.Linear(2, 8) if align else None  # Character overlap and offset -> cross-attention bias.
         self.names = list(configs)
         self.inputs = nn.ModuleDict({m: nn.ModuleList(nn.Sequential(nn.RMSNorm(c['hidden']), nn.Linear(c['hidden'], WIDTH))
                                                       for _ in range(SAMPLED)) for m, c in configs.items()})
@@ -117,7 +120,7 @@ class Hub(nn.Module):
             x = mlp(attention(x, keys, keep))
         return x
 
-    def forward(self, source, target, states, embeddings, last, zero_memory=False):
+    def forward(self, source, target, states, embeddings, last, zero_memory=False, features=None, dropout=0.0):
         """Per-layer residual inputs [layer, N, hidden] for target tokens; last[t] = latest source token for t.
 
         zero_memory replaces the source memory with zeros: what the target side alone predicts.
@@ -126,14 +129,19 @@ class Hub(nn.Module):
         if zero_memory:
             memory = torch.zeros_like(memory)
         e = embeddings.to(self.latent.dtype)
+        if dropout and self.training:  # Hide some target tokens so the decoder must read the source memory.
+            e = e * (torch.rand(len(e), 1, device=e.device) >= dropout)
         y = self.seed[target](e)[:, None] + self.latent  # [N, latent, d]
         own, own_mask = local_index(torch.arange(len(y), device=y.device), WINDOW, y.device)
         cross, cross_mask = local_index(last, WINDOW, y.device)
+        extra = None
+        if self.align is not None and features is not None:  # [N, W, 2] -> [N, H, W * slots]
+            extra = self.align(features.to(y.dtype)).permute(0, 2, 1).repeat_interleave(SLOTS, -1)
         for self_attention, cross_attention, mlp in self.decoder:
             keys, keep = gather(y, own, own_mask)
             y = self_attention(y, keys, keep)
             keys, keep = gather(memory, cross, cross_mask)
-            y = mlp(cross_attention(y, keys, keep))
+            y = mlp(cross_attention(y, keys, keep, extra))
         y = self.norm(y)
         mixed = torch.einsum('lk,nkd->lnd', self.mix[target].softmax(-1), y)
         scale, shift = self.film[target].unbind(1)
@@ -145,6 +153,20 @@ def latest_source(source_offsets, target_offsets):
     """For each target token, the index of the last source token starting before the target token ends."""
     starts = [s for s, _ in source_offsets]
     return [bisect.bisect_left(starts, end) - 1 if end > start else -1 for start, end in target_offsets]
+
+
+def alignment(source_offsets, target_offsets, last, device):
+    """[N, W, 2] per target token and window source token: character overlap share and centre offset / 16."""
+    out = torch.zeros(len(target_offsets), WINDOW, 2)
+    for t, ((ts, te), end) in enumerate(zip(target_offsets, last)):
+        for w in range(WINDOW):
+            i = end - (WINDOW - 1 - w)
+            if end < 0 or i < 0:
+                continue
+            ss, se = source_offsets[i]
+            out[t, w, 0] = max(0, min(se, te) - max(ss, ts)) / max(1, te - ts)
+            out[t, w, 1] = max(-4.0, min(4.0, ((ss + se) - (ts + te)) / 32))
+    return out.to(device)
 
 
 def tokenize(tokenizer, text, limit):
@@ -200,7 +222,7 @@ def pre_rope(model, layer, x):
     return k.float(), attention.v_proj(h).view(len(x), -1, dim).float()
 
 
-def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False):
+def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropout=0.0):
     tokens = {m: tokenize(pair.tokenizers[m], text, limit) for m in (source, target)}
     (s_ids, s_off), (t_ids, t_off) = tokens[source], tokens[target]
     source_states = pair.states(source, s_ids)
@@ -210,7 +232,8 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False):
     model = pair.models[target]
     embeddings = target_states[0][0]
     last = latest_source(s_off, t_off)
-    predicted = hub(source, target, states, embeddings, last, zero_memory)
+    features = alignment(s_off, t_off, last, embeddings.device) if hub.align is not None else None
+    predicted = hub(source, target, states, embeddings, last, zero_memory, features, dropout)
     keep = torch.tensor([o[1] > o[0] for o in t_off], device=embeddings.device)  # Skip BOS: it stays native.
     total = 0.0
     for layer in range(model.config.num_hidden_layers):
@@ -226,7 +249,7 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False):
 def train(args):
     pair = Pair()
     device = next(iter(pair.models.values())).device
-    hub = Hub(pair.configs()).to(device)
+    hub = Hub(pair.configs(), align=args.align).to(device)
     if args.resume:  # Continue stage 1 from a saved hub with a fresh schedule.
         hub.load_state_dict(torch.load(args.resume, map_location=device, weights_only=False)['state'])
     print(f'hub parameters {sum(p.numel() for p in hub.parameters()) / 1e6:.1f}M', flush=True)
@@ -241,6 +264,7 @@ def train(args):
     choose, log, started = random.Random(20261201), (args.out / 'log.jsonl').open('a'), time.time()
 
     def evaluate(zero_memory=False):
+        hub.eval()
         with torch.no_grad():
             return {f'{s}->{t}': sum(stage1_loss(pair, hub, s, t, x, args.limit, zero_memory).item() for x in held) / len(held)
                     for s, t, _ in directions}
@@ -259,7 +283,8 @@ def train(args):
             edge += share
             if u < edge:
                 break
-        loss = stage1_loss(pair, hub, s, t, texts[step % len(texts)], args.limit)
+        hub.train()
+        loss = stage1_loss(pair, hub, s, t, texts[step % len(texts)], args.limit, dropout=args.dropout)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(hub.parameters(), 1.0)
         optimizer.step()
@@ -274,7 +299,8 @@ def train(args):
             print(json.dumps(record), flush=True)
             log.write(json.dumps(record) + '\n')
             log.flush()
-            torch.save({'state': hub.state_dict(), 'configs': pair.configs(), 'models': MODELS, 'step': step},
+            torch.save({'state': hub.state_dict(), 'configs': pair.configs(), 'models': MODELS, 'step': step,
+                        'align': args.align, 'dropout': args.dropout},
                        args.out / 'hub.pt')
     print('TRAIN DONE', flush=True)
 
@@ -330,6 +356,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('speed', 'train'))
     parser.add_argument('--resume', type=Path, help='Start from this hub.pt')
+    parser.add_argument('--dropout', type=float, default=0.0, help='Share of target token embeddings hidden in training')
+    parser.add_argument('--align', action='store_true', help='Character alignment bias in cross-attention')
     parser.add_argument('--ablate', action='store_true', help='With --resume: held error with and without memory')
     parser.add_argument('--length', type=int, default=8192)
     parser.add_argument('--limit', type=int, default=2048, help='Training tokens per text')
