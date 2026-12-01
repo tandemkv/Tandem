@@ -94,12 +94,17 @@ def main():
                                qwen.hidden_size, 2, qwen.num_hidden_layers * qwen.num_key_value_heads,
                                qwen.hidden_size // qwen.num_attention_heads, args.xattn).to(h.device, torch.bfloat16).eval()
 
+        windowed = {}  # Per (prefix, start): built once with the plan, like FastMap.plan.
+
         @torch.no_grad()
         def fast(source, plan, embeddings, rows=None):
             base = fast_base(source, plan, embeddings)
             rows = rows[len(rows) - len(base):]
+            key = (id(rows[0]) if rows else 0, len(rows))
+            if key not in windowed:
+                windowed[key] = xattn.windows(rows, module.window, source.device)
             delta = module(source, rows, embeddings[len(embeddings) - len(base):], h.normalization,
-                           smol.num_key_value_heads)
+                           smol.num_key_value_heads, windowed[key])
             return xattn.combine(base, delta.float(), module.gain.float(), h.normalization)
     rows = []
     for length in args.lengths:

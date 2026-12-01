@@ -69,13 +69,16 @@ class Aligner(nn.Module):
         nn.init.zeros_(self.readout.bias)
         self.gain = nn.Parameter(torch.ones(roles, layer_heads))
 
-    def forward(self, source, rows, embeddings, normalization, source_heads):
-        """K/V change [token, role, layer-head, dim] in normalized target units for the target tokens of `rows`."""
-        x = (source.float() - normalization['source_mean']) / normalization['source_std']
-        x = x.unflatten(-2, (-1, source_heads))[:, :, list(SOURCE_LAYERS)]  # [S, role, layer, head, dim]
-        x = x.transpose(1, 2).flatten(1)  # [S, layer, role, head, dim] flattened: each layer's [K; V].
-        memory = self.source(x.to(self.source.weight.dtype))
-        index, mask = windows(rows, self.window, memory.device)
+    def forward(self, source, rows, embeddings, normalization, source_heads, windowed=None):
+        """K/V change [token, role, layer-head, dim] in normalized target units for the target tokens of `rows`.
+
+        `windowed` is an optional precomputed windows(rows, ...) result, to keep that CPU work out of the call.
+        """
+        pick = lambda t: t.unflatten(-2, (-1, source_heads))[..., list(SOURCE_LAYERS), :, :]  # noqa: E731
+        mean, std = pick(normalization['source_mean']), pick(normalization['source_std'])
+        x = ((pick(source).float() - mean) / std).to(self.source.weight.dtype)  # [S, role, layer, head, dim]
+        memory = self.source(x.transpose(1, 2).flatten(1))  # Each layer's [K; V], six layers.
+        index, mask = windowed or windows(rows, self.window, memory.device)
         y = self.embed(embeddings.to(memory.dtype))
         for block in self.blocks:
             y = block(y, memory, index, mask)
