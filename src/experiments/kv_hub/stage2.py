@@ -139,7 +139,7 @@ def loss_for(pair, hub, gains, source, target, kind, prefix, rest):
 
 @torch.no_grad()
 def calibrate(pair, hub, gains, stream, count):
-    """Set each log-gain so the hub's pre-RoPE K/V RMS per layer, role and head matches native (cross-family)."""
+    """Set each key log-gain so the hub's pre-RoPE key RMS per layer and head matches native (cross-family)."""
     names = list(pair.models)
     for source, target in ((names[0], names[1]), (names[1], names[0])):
         model = pair.models[target]
@@ -162,7 +162,9 @@ def calibrate(pair, hub, gains, stream, count):
                     sums[row, layer, 0] += k[keep].pow(2).mean((0, 2))
                     sums[row, layer, 1] += v[keep].pow(2).mean((0, 2))
             done += 1
-        gains[target].data.copy_(0.5 * torch.log(sums[0] / sums[1].clamp(min=1e-12)))
+        # Keys only: restoring key RMS restores attention temperature, but inflating values that stage 1 shrank
+        # toward their mean amplifies their error (a 3-row check: M->Q RACE KL .19 -> 2.41 with values scaled).
+        gains[target].data[:, 0] = 0.5 * torch.log(sums[0, :, 0] / sums[1, :, 0].clamp(min=1e-12))
         print(f'calibrated {target}: mean log-gain K {gains[target][:, 0].mean():.3f} V {gains[target][:, 1].mean():.3f}',
               flush=True)
 
