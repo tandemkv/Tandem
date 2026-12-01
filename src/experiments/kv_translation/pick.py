@@ -27,6 +27,7 @@ from mcq import choice, items, squad_scores
 from metrics import entities, first_sentence, token_f1
 
 
+@torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkpoints', type=Path, nargs='+', required=True)

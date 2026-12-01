@@ -2,6 +2,7 @@
 import torch
 
 import hidden
+import xattn
 
 from mapper import capture, overlap_alignment, split_prompt, target_embeddings, translate
 from refresh import FRACTIONS, SELECTIONS, body_tokens, refresh
@@ -38,6 +39,13 @@ def translated(name):
         embeddings = target_embeddings(harness.qwen, prepared.target_ids) if 'mix_emb' in checkpoint else None
         features = translate(prepared.source, prepared.alignment_for(checkpoint), checkpoint,
                              harness.normalization, harness.smol.config.num_key_value_heads, embeddings)
+        if checkpoint.get('kind') == 'xattn':  # A cross-attention residual on the frozen linear map.
+            if '_module' not in checkpoint:
+                checkpoint['_module'] = xattn.build(checkpoint['xattn_state'], checkpoint['xattn_config']).to(harness.device)
+            module = checkpoint['_module']
+            delta = module(prepared.source, prepared.overlap, target_embeddings(harness.qwen, prepared.target_ids),
+                           harness.normalization, harness.smol.config.num_key_value_heads)
+            features = xattn.combine(features.float(), delta, module.gain, harness.normalization).to(features.dtype)
         if checkpoint.get('lead'):  # Trained behind Qwen's own header line, so it runs behind it too.
             header = len(prepared.target_ids) - len(body_tokens(harness, prepared))
             features[:header] = capture(harness.qwen, prepared.target_ids[:header]).to(features)

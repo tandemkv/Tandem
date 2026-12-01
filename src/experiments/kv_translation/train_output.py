@@ -34,6 +34,7 @@ from conditions import Prepared
 from data import bridge_train_cases, wiki_cases
 from mcq import items
 import hidden
+import xattn
 from mapper import capture, target_embeddings, to_cache, translate
 from refresh import body_tokens
 from metrics import entities, first_sentence, token_f1
@@ -108,8 +109,14 @@ def features_for(h, example, mapping, source):
     if 'hidden' in mapping:
         return hidden.translate_hidden(h.qwen, mapping['hidden'], source, example.alignments['overlap'], example.target,
                                        h.normalization, h.smol.config.num_key_value_heads, example.fixed)
-    features = translate(source, example.alignments[mapping.get('pooling', 'align')], mapping, h.normalization,
-                         h.smol.config.num_key_value_heads, embed(h, example, mapping))
+    with torch.set_grad_enabled(torch.is_grad_enabled() and 'xattn' not in mapping):  # A frozen base under xattn.
+        features = translate(source, example.alignments[mapping.get('pooling', 'align')], mapping, h.normalization,
+                             h.smol.config.num_key_value_heads, embed(h, example, mapping))
+    if 'xattn' in mapping:
+        module = mapping['xattn']
+        delta = module(source, example.alignments['overlap'], target_embeddings(h.qwen, example.target),
+                       h.normalization, h.smol.config.num_key_value_heads)
+        features = xattn.combine(features.float(), delta, module.gain, h.normalization)
     if example.lead is not None:  # Causality makes Qwen's own lead exact; the map fits the rest behind it.
         features = torch.cat((example.lead.to(features), features[len(example.lead):]))
     return features
@@ -186,6 +193,10 @@ def main():
     parser.add_argument('--mix-proj', type=int, default=0,
                         help='Project each source layer\'s K and V to this width first, shared by all target layers')
     parser.add_argument('--embed', action='store_true', help='Let the mixing residual read the target token embedding')
+    parser.add_argument('--xattn', type=int, default=0, help='Train a cross-attention residual of this width')
+    parser.add_argument('--xattn-blocks', type=int, default=4)
+    parser.add_argument('--xattn-window', type=int, default=8, help='Source tokens each target token reads')
+    parser.add_argument('--xattn-lr', type=float, default=2e-4)
     parser.add_argument('--hidden', type=Path, help='Train a hidden-state translator from this stage-1 checkpoint')
     parser.add_argument('--split', type=float, default=0.0,
                         help='Share of prompts with extra native body tokens: 16, 32 or 48, or --lead-shares of the body')
@@ -235,6 +246,15 @@ def main():
             mapping[name] = value.to(weights.device) if name == 'mix_layers' else torch.nn.Parameter(value.to(weights))
         groups.append({'params': [mapping[k] for k in ('mix_proj', 'mix_down', 'mix_conv', 'mix_up', 'mix_emb') if k in mapping],
                        'lr': args.mix_lr})
+    if args.xattn:  # The start map stays frozen; only the cross-attention residual trains.
+        mapping['weights'].requires_grad_(False)
+        qwen, smol = h.qwen.config, h.smol.config
+        module = xattn.Aligner(len(xattn.SOURCE_LAYERS) * 2 * smol.num_key_value_heads * (smol.hidden_size // smol.num_attention_heads),
+                               qwen.hidden_size, 2, qwen.num_hidden_layers * qwen.num_key_value_heads,
+                               qwen.hidden_size // qwen.num_attention_heads, args.xattn, args.xattn_blocks,
+                               window=args.xattn_window).to(h.device)
+        mapping['xattn'] = module
+        groups = [{'params': list(module.parameters()), 'lr': args.xattn_lr, 'weight_decay': 0.01}]
     if args.hidden:  # A hidden-state translator replaces the linear map; --start only names the lineage.
         stage1 = torch.load(args.hidden, map_location=h.device, weights_only=True)
         module = hidden.build(stage1['state']).to(h.device)
@@ -329,6 +349,9 @@ def main():
             if current < best or probes:
                 tensors = ({'kind': 'hidden', 'state': {k: v.detach().cpu() for k, v in mapping['hidden'].state_dict().items()}}
                            if 'hidden' in mapping else {k: v.detach().cpu() for k, v in mapping.items() if torch.is_tensor(v)})
+                if 'xattn' in mapping:
+                    tensors |= {'kind': 'xattn', 'xattn_config': mapping['xattn'].config,
+                                'xattn_state': {k: v.detach().cpu() for k, v in mapping['xattn'].state_dict().items()}}
                 state = tensors | {
                             'lead': args.lead, 'lead_shares': args.lead_shares, 'coupled': coupled, 'pooling': mapping.get('pooling', 'overlap'), 'split': args.split, 'skew': args.skew, 'bridge': args.bridge, 'squad': args.squad, 'race': args.race, 'wiki': args.wiki,
                             'accum': args.accum, 'warmup': args.warmup, 'cosine': args.cosine, 'mix_lr': args.mix_lr, 'mlp_lr': args.mlp_lr, 'start': args.start,
