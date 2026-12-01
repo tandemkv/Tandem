@@ -63,7 +63,7 @@ def items(task, count, seed=20261129):
     repo, revision, path = TASKS[task]
     rows = pq.read_table(hf_hub_download(repo, path, repo_type='dataset', revision=revision)).to_pylist()
     random.Random(seed).shuffle(rows)
-    if task == 'quality':  # Articles up to about 6k tokens: longer ones overflow a GPU in float32.
+    if task == 'quality':  # Articles up to about 6k tokens, the long-context range we time.
         rows = [row for row in rows if len(row['article'].split()) <= QUALITY_WORDS]
     out, kind = [], task.removesuffix('-train')
     for i, row in enumerate(rows[:count]):
