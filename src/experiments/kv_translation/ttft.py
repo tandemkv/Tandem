@@ -27,6 +27,7 @@ from huggingface_hub import hf_hub_download
 
 import harness
 from conditions import Prepared, translated
+import xattn
 from data import Case
 from fast import FastMap, fast_cache
 from mapper import capture, target_embeddings
@@ -63,6 +64,8 @@ def main():
     parser.add_argument('--leads', type=float, nargs='+', default=[0.0, 0.25, 0.5])
     parser.add_argument('--checkpoint', default='output5c3')
     parser.add_argument('--repeats', type=int, default=10)
+    parser.add_argument('--xattn', type=int, default=0,
+                        help='Time a cross-attention residual of this width (xattn.Aligner, 4 blocks) on random weights')
     parser.add_argument('--random-mix', type=int, default=0,
                         help='Time the mixing residual of this width (with shared projection and embedding) on random '
                              'weights: speed does not depend on the weights')
@@ -83,7 +86,26 @@ def main():
                   'mix_emb': torch.randn(layers, h.qwen.config.hidden_size, width, generator=g) * 0.01}
         checkpoint |= {k: v.to(checkpoint['weights'].device) for k, v in random.items()}
     build = translated(args.checkpoint)
-    fast = FastMap(h.checkpoints[args.checkpoint], h.normalization, h.smol.config.num_key_value_heads)
+    fast_base = FastMap(h.checkpoints[args.checkpoint], h.normalization, h.smol.config.num_key_value_heads)
+    fast = lambda source, plan, embeddings, rows=None: fast_base(source, plan, embeddings)  # noqa: E731
+    if args.xattn:  # Base map plus the residual for the mapped tokens; its window gather is built per call.
+        qwen, smol = h.qwen.config, h.smol.config
+        module = xattn.Aligner(len(xattn.SOURCE_LAYERS) * 2 * smol.num_key_value_heads * (smol.hidden_size // smol.num_attention_heads),
+                               qwen.hidden_size, 2, qwen.num_hidden_layers * qwen.num_key_value_heads,
+                               qwen.hidden_size // qwen.num_attention_heads, args.xattn).to(h.device, torch.bfloat16).eval()
+
+        windowed = {}  # Per (prefix, start): built once with the plan, like FastMap.plan.
+
+        @torch.no_grad()
+        def fast(source, plan, embeddings, rows=None):
+            base = fast_base(source, plan, embeddings)
+            rows = rows[len(rows) - len(base):]
+            key = (id(rows[0]) if rows else 0, len(rows))
+            if key not in windowed:
+                windowed[key] = xattn.windows(rows, module.window, source.device)
+            delta = module(source, rows, embeddings[len(embeddings) - len(base):], h.normalization,
+                           smol.num_key_value_heads, windowed[key])
+            return xattn.combine(base, delta.float(), module.gain.float(), h.normalization)
     rows = []
     for length in args.lengths:
         text = f'Passage:\n{passage(h, length)}\n\nQuestion: What is the passage mainly about?\nAnswer:'
@@ -107,14 +129,14 @@ def main():
 
             def fused():  # Native lead prefill, then the fused map on the rest only.
                 cache = h.forward(ids[:count]).past_key_values if count else None
-                h.forward(p.suffix, fast_cache(h.qwen, fast(p.source, plans[count], embeddings), cache))
+                h.forward(p.suffix, fast_cache(h.qwen, fast(p.source, plans[count], embeddings, p.overlap), cache))
             row[f'translated{round(lead * 100)}_ms'] = timed(reference, args.repeats)
             row[f'fused{round(lead * 100)}_ms'] = timed(fused, args.repeats)
         for lead in args.leads:  # Parts of the fused time: native lead prefill and the suffix forward on a ready cache.
             count = round(lead * n)
             if count:
                 row[f'lead{round(lead * 100)}_ms'] = timed(lambda: h.forward(ids[:count]), args.repeats)
-            ready = fast_cache(h.qwen, fast(p.source, plans[count], embeddings),
+            ready = fast_cache(h.qwen, fast(p.source, plans[count], embeddings, p.overlap),
                                h.forward(ids[:count]).past_key_values if count else None)
             length = ready.get_seq_length()
 
@@ -123,11 +145,11 @@ def main():
                 ready.crop(length)
             row[f'suffix{round(lead * 100)}_ms'] = timed(suffix, args.repeats)
         row['map_ms'] = timed(lambda: build(h, p), args.repeats)
-        row['fused_map_ms'] = timed(lambda: fast(p.source, plans[0], embeddings), args.repeats)
-        reference_features, fused_features = build(h, p).float(), fast(p.source, plans[0], embeddings).float()
+        row['fused_map_ms'] = timed(lambda: fast(p.source, plans[0], embeddings, p.overlap), args.repeats)
+        reference_features, fused_features = build(h, p).float(), fast(p.source, plans[0], embeddings, p.overlap).float()
         row['fused_relative_error'] = ((fused_features - reference_features).norm() / reference_features.norm()).item()
         logits = [h.forward(p.suffix, c).logits[0, -1].float().log_softmax(-1) for c in
-                  (h.cache(build(h, p)), fast_cache(h.qwen, fast(p.source, plans[0], embeddings)))]
+                  (h.cache(build(h, p)), fast_cache(h.qwen, fast(p.source, plans[0], embeddings, p.overlap)))]
         row['fused_kl'] = (logits[0].exp() * (logits[0] - logits[1])).sum().item()
         row['fused_same_top1'] = bool(logits[0].argmax() == logits[1].argmax())
         print(json.dumps(row), flush=True)
