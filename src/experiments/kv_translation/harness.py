@@ -78,6 +78,9 @@ LARGE = {  # TANDEM_PAIR=large: the scale check. Its normalization and maps come
         'large2': ('experiments/large2-20261130-115913/output-4000.pt',  # large1 continued at lr 1e-5
                    '3b5548498664f67f0f06a30228b05894196cfd79bf28dda8cc2cd8230236c770',
                    '0d2543042b26b86e57764168b7132a6b8feb021a'),
+        'largemix': ('experiments/largemix-20261130-171947/output-7500.pt',  # large2 on a multi-genre mix
+                     'be94ace90da3e709035118f86877f1caee3d27fcb80adeab50b3c7352c922119',
+                     'b16aa173167f2d3213b5727a2fac1c37f0802974'),
     },
 }
 PAIR = os.environ.get('TANDEM_PAIR', 'small')
