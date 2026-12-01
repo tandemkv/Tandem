@@ -138,6 +138,36 @@ def loss_for(pair, hub, gains, source, target, kind, prefix, rest):
 
 
 @torch.no_grad()
+def calibrate(pair, hub, gains, stream, count):
+    """Set each log-gain so the hub's pre-RoPE K/V RMS per layer, role and head matches native (cross-family)."""
+    names = list(pair.models)
+    for source, target in ((names[0], names[1]), (names[1], names[0])):
+        model = pair.models[target]
+        sums = torch.zeros(2, *gains[target].shape, device=gains[target].device)  # [native or hub, layer, K/V, head]
+        done = 0
+        while done < count:
+            _, prefix, _ = next(stream)
+            prefix = trim(pair.tokenizers[source], trim(pair.tokenizers[target], prefix, PREFIX), PREFIX)
+            s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
+            t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
+            states, native = pair.states(source, s_ids), pair.states(target, t_ids)
+            picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+            last = latest_source(s_off, t_off)
+            features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
+            x = hub(source, target, picks, native[0][0], last, features=features)
+            keep = torch.tensor([o[1] > o[0] for o in t_off], device=model.device)
+            for layer in range(model.config.num_hidden_layers):
+                for row, h in enumerate((native[layer][0], x[layer])):
+                    k, v = pre_rope(model, layer, h)
+                    sums[row, layer, 0] += k[keep].pow(2).mean((0, 2))
+                    sums[row, layer, 1] += v[keep].pow(2).mean((0, 2))
+            done += 1
+        gains[target].data.copy_(0.5 * torch.log(sums[0] / sums[1].clamp(min=1e-12)))
+        print(f'calibrated {target}: mean log-gain K {gains[target][:, 0].mean():.3f} V {gains[target][:, 1].mean():.3f}',
+              flush=True)
+
+
+@torch.no_grad()
 def picker(pair, hub, gains, count):
     """Cross-family agreement with the native target: RACE choice (and 4-choice KL), SQuAD-short first-line F1."""
     names, out = list(pair.models), {}
@@ -171,11 +201,12 @@ def picker(pair, hub, gains, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--hub', type=Path, required=True, help='Stage-1 hub.pt')
-    parser.add_argument('--lr', type=float, default=2e-5)
-    parser.add_argument('--gain-lr', type=float, default=5e-4)
+    parser.add_argument('--lr', type=float, default=4e-5)
+    parser.add_argument('--gain-lr', type=float, default=2e-3)
+    parser.add_argument('--calibrate', type=int, default=24, help='Passages for the RMS init of the gains (0: none)')
     parser.add_argument('--steps', type=int, default=3000, help='Optimizer steps (8 prompts each)')
     parser.add_argument('--minutes', type=float, default=90)
-    parser.add_argument('--warmup', type=int, default=100)
+    parser.add_argument('--warmup', type=int, default=50)
     parser.add_argument('--picks', type=int, default=3, help='Picker runs during training, evenly spaced in time')
     parser.add_argument('--count', type=int, default=100, help='Picker rows per task and direction')
     parser.add_argument('--out', type=Path, required=True)
@@ -213,8 +244,12 @@ def main():
                     'picker': record.get('picker')}, args.out / f'hub-{step}.pt')
 
     hub.eval()
-    base = picker(pair, hub, gains, args.count)
-    save(0, {'step': 0, 'picker': base})
+    base = picker(pair, hub, gains, args.count)  # Uncalibrated: the early stop compares against this.
+    record = {'step': 0, 'picker': base}
+    if args.calibrate:
+        calibrate(pair, hub, gains, stream, args.calibrate)
+        record['calibrated'] = picker(pair, hub, gains, args.count)
+    save(0, record)
     started, step, running, next_pick = time.time(), 0, [], 1
     clock['start'] = started
     while step < args.steps and time.time() - started < args.minutes * 60:
