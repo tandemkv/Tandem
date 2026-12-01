@@ -31,7 +31,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkpoints', type=Path, nargs='+', required=True)
     parser.add_argument('--average', action='store_true', help='Also score the mean of the first and last checkpoint')
-    parser.add_argument('--count', type=int, default=100)
+    parser.add_argument('--count', type=int, default=300)
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
     h = harness.Harness('cuda')
@@ -82,7 +82,7 @@ def main():
     for name, row in sorted(table.items(), key=lambda item: -item[1]['mean']):
         print(f"{name:16s} " + ' '.join(f'{k} {v:.3f}' for k, v in row.items()), flush=True)
     if args.out:
-        args.out.write_text(json.dumps(table, indent=2))
+        args.out.write_text(json.dumps({'means': table, 'items': scores}, indent=2))  # Items allow paired diffs.
 
 
 if __name__ == '__main__':
