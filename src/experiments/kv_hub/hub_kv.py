@@ -1,0 +1,107 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "torch==2.9.1", "transformers==4.57.1", "accelerate==1.9.0", "safetensors==0.6.2", "huggingface-hub==0.36.0",
+#   "sentencepiece==0.2.0", "protobuf==6.31.1",
+# ]
+# ///
+"""Tandem v2 groundwork: K/V from per-layer residual inputs, for a hidden-state hub between two model families.
+
+kv_from_hidden applies a frozen layer's input norm, K/V projections, Qwen3's per-head key norm when present, and
+RoPE in float32, then casts to the model dtype. The check rebuilds each model's own cache from its hidden states
+and compares it with the cache the model writes, plus the next-token logits after a short suffix.
+
+  hub_kv.py check   -> per-model max relative error of rebuilt K/V and top-1 agreement after the suffix
+"""
+import argparse
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+MODELS = {  # name: (repo, revision)
+    'qwen3': ('Qwen/Qwen3-4B', '1cfa9a7208912126459214e8b04321603b3df60c'),
+    'mistral': ('mistralai/Mistral-7B-Instruct-v0.3', 'c170c708c41dac9275d15a8fff4eca08d52bab71'),
+}
+
+
+def load(name, device='cuda', dtype=torch.bfloat16):
+    repo, revision = MODELS[name]
+    tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision)
+    model = AutoModelForCausalLM.from_pretrained(repo, revision=revision, dtype=dtype,
+                                                 attn_implementation='sdpa').to(device).eval()
+    return tokenizer, model
+
+
+def rotate_half(x):
+    a, b = x.chunk(2, dim=-1)
+    return torch.cat((-b, a), dim=-1)
+
+
+@torch.no_grad()
+def kv_from_hidden(model, layer, x, positions):
+    """Rotated keys and values [1, kv heads, token, dim] for residual inputs x [token, hidden] at positions."""
+    block = model.model.layers[layer]
+    attention, config = block.self_attn, model.config
+    dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
+    h = block.input_layernorm(x.to(model.dtype))
+    k = attention.k_proj(h).view(len(x), -1, dim)
+    v = attention.v_proj(h).view(len(x), -1, dim)
+    if hasattr(attention, 'k_norm'):  # Qwen3 normalizes each key head before RoPE.
+        k = attention.k_norm(k)
+    cos, sin = model.model.rotary_emb(k.float(), positions[None])  # float32 angles: [1, token, dim]
+    k = k.float() * cos[0, :, None] + rotate_half(k.float()) * sin[0, :, None]
+    return k.to(model.dtype).transpose(0, 1)[None], v.transpose(0, 1)[None]
+
+
+@torch.no_grad()
+def residual_inputs(model, ids):
+    """Each layer's residual input [layer, token, hidden] and the cache the model writes for ids."""
+    out = model(input_ids=torch.tensor([ids], device=model.device), use_cache=True, output_hidden_states=True)
+    return torch.stack(out.hidden_states[:-1])[:, 0], out.past_key_values
+
+
+@torch.no_grad()
+def check(name, prompt, suffix):
+    tokenizer, model = load(name)
+    ids = tokenizer(prompt, add_special_tokens=True).input_ids
+    rest = tokenizer(suffix, add_special_tokens=False).input_ids
+    states, native = residual_inputs(model, ids)
+    positions = torch.arange(len(ids), device=model.device)
+    rebuilt, worst = DynamicCache(config=model.config), 0.0
+    for layer in range(model.config.num_hidden_layers):
+        k, v = kv_from_hidden(model, layer, states[layer], positions)
+        nk, nv = native.layers[layer].keys, native.layers[layer].values
+        for a, b in ((k, nk), (v, nv)):
+            worst = max(worst, ((a.float() - b.float()).norm() / b.float().norm()).item())
+        rebuilt.update(k, v, layer)
+    logits = []
+    for cache in (native, rebuilt):
+        start = cache.get_seq_length()
+        pos = torch.arange(start, start + len(rest), device=model.device)
+        logits.append(model(input_ids=torch.tensor([rest], device=model.device), past_key_values=cache,
+                            cache_position=pos, position_ids=pos[None]).logits[0, -1].float())
+    same = bool(logits[0].argmax() == logits[1].argmax())
+    gap = (logits[0] - logits[1]).abs().max().item()
+    print(f'{name}: layers {model.config.num_hidden_layers} tokens {len(ids)} max K/V rel err {worst:.2e} '
+          f'top1 same {same} max logit gap {gap:.3f}', flush=True)
+    del model
+    torch.cuda.empty_cache()
+    return worst, same
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=('check',))
+    args = parser.parse_args()
+    prompt = ('The Treaty of Westphalia, signed in 1648, ended the Thirty Years\' War and established principles '
+              'of state sovereignty that shaped European diplomacy for centuries. Negotiations took place in the '
+              'cities of Osnabrück and Münster, involving delegates from the Holy Roman Empire, France, Sweden, '
+              'Spain, and the Dutch Republic. ') * 2
+    suffix = '\nQuestion: In which year was the treaty signed?\nAnswer:'
+    results = {name: check(name, prompt, suffix) for name in MODELS}
+    ok = all(err < 2e-2 and same for err, same in results.values())  # bfloat16 projections: ~1e-2 is exact.
+    print('CHECK PASSED' if ok else 'CHECK FAILED')
+
+
+if __name__ == '__main__':
+    main()
