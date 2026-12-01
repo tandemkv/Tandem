@@ -129,13 +129,16 @@ def main():
     parser.add_argument('--count', type=int, default=200)
     parser.add_argument('--conditions', nargs='+', default=['question_only', 'native', 'output3'])
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--dtype', choices=('float32', 'bfloat16'), default='float32',
+                        help='Model dtype; bfloat16 fits long passages such as QuALITY on one GPU')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     directory = args.out / f'{args.task}-{time.strftime("%Y%m%d-%H%M%S")}'
     directory.mkdir(parents=True)
-    h = harness.Harness(args.device)
+    h = harness.Harness(args.device, getattr(torch, args.dtype))
     (directory / 'config.json').write_text(json.dumps({'task': args.task, 'dataset': TASKS[args.task], 'count': args.count,
-                                                       'conditions': args.conditions, 'commit': git_commit()}, indent=2))
+                                                       'conditions': args.conditions, 'dtype': args.dtype,
+                                                       'commit': git_commit()}, indent=2))
     rows = []
     with (directory / 'rows.jsonl').open('x') as stream:
         for i, (case, labels, gold) in enumerate(items(args.task, args.count), 1):
