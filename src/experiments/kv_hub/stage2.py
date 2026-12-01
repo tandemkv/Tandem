@@ -202,7 +202,7 @@ def picker(pair, hub, gains, count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--hub', type=Path, required=True, help='Stage-1 hub.pt')
+    parser.add_argument('--hub', type=Path, required=True, help='Stage-1 hub.pt, or a stage-2 hub-N.pt to continue')
     parser.add_argument('--lr', type=float, default=4e-5)
     parser.add_argument('--gain-lr', type=float, default=2e-3)
     parser.add_argument('--calibrate', type=int, default=0, help='Passages for an RMS init of the key gains (0: none)')
@@ -211,6 +211,7 @@ def main():
     parser.add_argument('--warmup', type=int, default=50)
     parser.add_argument('--picks', type=int, default=3, help='Picker runs during training, evenly spaced in time')
     parser.add_argument('--count', type=int, default=100, help='Picker rows per task and direction')
+    parser.add_argument('--seed', type=int, default=20261201, help='Prompt stream order (change it when resuming)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -221,6 +222,9 @@ def main():
     hub.load_state_dict(saved['state'])
     gains = {m: torch.zeros(c.config.num_hidden_layers, 2, c.config.num_key_value_heads, device=device,
                             requires_grad=True) for m, c in pair.models.items()}
+    with torch.no_grad():  # Continue from a stage-2 checkpoint's gains (the optimizer state starts fresh).
+        for m, g in saved.get('gains', {}).items():
+            gains[m].copy_(g)
     shared = [p for n, p in hub.named_parameters() if not n.startswith(OWN)]
     own = [p for n, p in hub.named_parameters() if n.startswith(OWN)]
     optimizer = torch.optim.AdamW([{'params': shared + own, 'lr': args.lr, 'weight_decay': 0.01},
@@ -235,7 +239,7 @@ def main():
     names = list(pair.models)
     plan = {names[1]: [(names[0], names[1])] * 3 + [(names[1], names[1])],
             names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
-    stream, log = prompts(), (args.out / 'log.jsonl').open('a')
+    stream, log = prompts(args.seed), (args.out / 'log.jsonl').open('a')
 
     def save(step, record):
         log.write(json.dumps(record) + '\n')
