@@ -1,0 +1,269 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "torch==2.9.1", "transformers==4.57.1", "accelerate==1.9.0", "safetensors==0.6.2", "huggingface-hub==0.36.0",
+#   "sentencepiece==0.2.0", "protobuf==6.31.1", "pyarrow==21.0.0",
+# ]
+# ///
+"""Tandem v2 stage 2: fit the hub to the frozen target's next-token distributions.
+
+The passage goes through the hub; the target reads the rest natively. QA prompts (HotpotQA flipped / bridge / full,
+SQuAD-train, RACE-train) use v1's skew KL against the native target's greedy answer: 0.3 forward + 0.7 reverse
+on answer positions, weighted by 1 + 4 JSD(native with the passage || without it), plus 0.25 forward on the
+question. WikiText prompts put the first 75% through the hub and fit the next 64 tokens with forward KL.
+A learned log-gain per target layer, role and KV head rescales the predicted K/V before RoPE. Each optimizer
+step runs four prompts into each target (three cross-family, one self) and balances the shared hub gradients of
+the two targets to equal norm. Both language models stay frozen.
+
+  stage2.py --hub DIR/hub.pt --minutes 90 --out DIR2   -> DIR2/hub.pt (with gains), DIR2/log.jsonl
+"""
+import argparse
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+
+import torch
+from transformers import DynamicCache
+
+from hub import Hub, Pair, alignment, latest_source, pre_rope, sampled_layers, tokenize
+from hub_eval import hub_cache, letter_ids, native_cache, run_suffix
+from hub_kv import rotate_half
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
+from data import bridge_train_cases, wiki_cases  # noqa: E402
+from mcq import items, squad_scores  # noqa: E402
+from train_keys import train_cases  # noqa: E402
+
+OWN = ('inputs.', 'seed.', 'mix.', 'film.', 'outputs.')  # Per-model hub parameters; the rest is shared.
+PREFIX, CONTINUATION, ANSWER = 1536, 64, 24
+
+
+def prompts(seed=20261201):
+    """An endless mix of (kind, prefix text, native text): QA .80 (Hotpot .35, SQuAD .25, RACE .20), WikiText .20."""
+    fit, _ = train_cases()
+    hotpot = [(c.prompt, c.split_at) for c in fit] + \
+             [(c.prompt, c.split_at) for c in bridge_train_cases()[:-300]] + \
+             [(c.prompt, c.split_at) for c in bridge_train_cases(flipped=True)[:-300]]
+    squad = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('squad-train', 30000)]
+    race = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('race-train', 30000)]
+    wiki = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(8000)]
+    choose = random.Random(seed)
+    for pool in (hotpot, squad, race, wiki):
+        choose.shuffle(pool)
+    streams = {'hotpot': iter(hotpot), 'squad': iter(squad), 'race': iter(race), 'wiki': iter(wiki)}
+    while True:
+        u = choose.random()
+        kind = 'hotpot' if u < .35 else 'squad' if u < .60 else 'race' if u < .80 else 'wiki'
+        item = next(streams[kind])
+        if kind == 'wiki':
+            cut = int(len(item) * 0.75)
+            yield kind, item[:cut], item[cut:]
+        else:
+            prompt, marker = item
+            cut = prompt.rfind(marker)
+            yield kind, prompt[:cut], prompt[cut:]
+
+
+def trainable_cache(pair, hub, gains, source, target, prefix):
+    """The hub's cache for the prefix with gradients to the hub and gains; a target BOS stays native."""
+    model = pair.models[target]
+    s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
+    t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
+    states = pair.states(source, s_ids)
+    picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+    embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
+    last = latest_source(s_off, t_off)
+    features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
+    x = hub(source, target, picks, embeddings, last, features=features)
+    bos = t_off[0] == (0, 0)
+    native = pair.states(target, t_ids[:1]) if bos else None
+    positions = torch.arange(len(t_ids), device=model.device)
+    cache = DynamicCache(config=model.config)
+    for layer in range(model.config.num_hidden_layers):
+        k, v = pre_rope(model, layer, x[layer])
+        k, v = k * gains[target][layer, 0].exp()[:, None], v * gains[target][layer, 1].exp()[:, None]
+        if bos:
+            with torch.no_grad():
+                nk, nv = pre_rope(model, layer, native[layer][0])
+            k, v = torch.cat((nk, k[1:])), torch.cat((nv, v[1:]))
+        k, v = k.to(model.dtype), v.to(model.dtype)
+        cos, sin = model.model.rotary_emb(k, positions[None])
+        k = k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]
+        cache.update(k.transpose(0, 1)[None], v.transpose(0, 1)[None], layer)
+    return cache, len(t_ids)
+
+
+def trim(tokenizer, text, limit):
+    """The text cut so it tokenizes to at most `limit` tokens (with any BOS)."""
+    _, offsets = tokenize(tokenizer, text, limit)
+    return text[:offsets[-1][1]] if offsets and offsets[-1][1] else text
+
+
+def loss_for(pair, hub, gains, source, target, kind, prefix, rest):
+    model, tokenizer = pair.models[target], pair.tokenizers[target]
+    prefix = trim(pair.tokenizers[source], trim(tokenizer, prefix, PREFIX), PREFIX)
+    suffix = tokenizer(rest, add_special_tokens=False).input_ids
+    with torch.no_grad():
+        if kind == 'wiki':
+            ids, answer = suffix[:CONTINUATION], None
+        else:
+            reply = run_suffix(model, native_cache(pair, target, prefix), suffix, True)
+            if not reply:
+                return None
+            ids, answer = suffix + reply[:-1], len(suffix) - 1
+        prefix_ids, _ = tokenize(tokenizer, prefix, 10 ** 6)
+        full = model(input_ids=torch.tensor([prefix_ids + ids], device=model.device)).logits[0, len(prefix_ids):]
+        teacher = full.float().log_softmax(-1)
+        weights = None
+        if answer is not None:  # How much each answer position depends on the passage, under the native target.
+            bos, _ = tokenize(tokenizer, '', 1)
+            base = model(input_ids=torch.tensor([bos + ids], device=model.device)).logits[0, len(bos):]
+            base, t = base.float().log_softmax(-1)[answer:], teacher[answer:]
+            middle = torch.logaddexp(t, base) - math.log(2)
+            jsd = 0.5 * ((t.exp() * (t - middle)).sum(-1) + (base.exp() * (base - middle)).sum(-1))
+            weights = 1 + 4 * jsd
+    cache, length = trainable_cache(pair, hub, gains, source, target, prefix)
+    pos = torch.arange(length, length + len(ids), device=model.device)
+    student = model(input_ids=torch.tensor([ids], device=model.device), past_key_values=cache, cache_position=pos,
+                    position_ids=pos[None]).logits[0].float().log_softmax(-1)
+    forward = (teacher.exp() * (teacher - student)).sum(-1)
+    if answer is None:
+        return forward.mean()
+    reverse = (student.exp() * (student - teacher)).sum(-1)[answer:]
+    head = 0.25 * forward[:answer].mean() if answer else 0.0
+    return head + (weights * (0.3 * forward[answer:] + 0.7 * reverse)).sum() / weights.sum()
+
+
+@torch.no_grad()
+def picker(pair, hub, gains, count):
+    """Cross-family agreement with the native target: RACE choice (and 4-choice KL), SQuAD-short first-line F1."""
+    names, out = list(pair.models), {}
+    for source, target in ((names[0], names[1]), (names[1], names[0])):
+        model, tokenizer = pair.models[target], pair.tokenizers[target]
+        for task in ('race', 'squad-short'):
+            scores, kls = [], []
+            for case, labels, _ in items(task, count):
+                cut = case.prompt.rfind('\n\nQuestion: ')
+                prefix, suffix = case.prompt[:cut], tokenizer(case.prompt[cut:], add_special_tokens=False).input_ids
+                generate = labels is None
+                ref = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
+                got = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains), suffix, generate)
+                if generate:
+                    first = [tokenizer.decode(ref).strip().split('\n')[0]]
+                    scores.append(squad_scores(tokenizer.decode(got), first)[1])
+                else:
+                    ids = letter_ids(tokenizer, len(labels))
+                    p, q = ref[ids].log_softmax(-1), got[ids].log_softmax(-1)
+                    scores.append(float(p.argmax() == q.argmax()))
+                    kls.append((p.exp() * (p - q)).sum().item())
+            out[f'{task} {source}->{target}'] = sum(scores) / len(scores)
+            if kls:
+                out[f'race_kl {source}->{target}'] = sum(kls) / len(kls)
+    agreement = [v for k, v in out.items() if not k.startswith('race_kl')]
+    out['mean'] = sum(agreement) / len(agreement)
+    out['race_kl'] = sum(v for k, v in out.items() if k.startswith('race_kl ')) / 2
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--hub', type=Path, required=True, help='Stage-1 hub.pt')
+    parser.add_argument('--lr', type=float, default=2e-5)
+    parser.add_argument('--gain-lr', type=float, default=5e-4)
+    parser.add_argument('--steps', type=int, default=3000, help='Optimizer steps (8 prompts each)')
+    parser.add_argument('--minutes', type=float, default=90)
+    parser.add_argument('--warmup', type=int, default=100)
+    parser.add_argument('--picks', type=int, default=3, help='Picker runs during training, evenly spaced in time')
+    parser.add_argument('--count', type=int, default=100, help='Picker rows per task and direction')
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    pair = Pair()
+    device = next(iter(pair.models.values())).device
+    saved = torch.load(args.hub, map_location='cpu', weights_only=False)
+    hub = Hub(saved['configs'], align=saved.get('align', False)).to(device)
+    hub.load_state_dict(saved['state'])
+    gains = {m: torch.zeros(c.config.num_hidden_layers, 2, c.config.num_key_value_heads, device=device,
+                            requires_grad=True) for m, c in pair.models.items()}
+    shared = [p for n, p in hub.named_parameters() if not n.startswith(OWN)]
+    own = [p for n, p in hub.named_parameters() if n.startswith(OWN)]
+    optimizer = torch.optim.AdamW([{'params': shared + own, 'lr': args.lr, 'weight_decay': 0.01},
+                                   {'params': list(gains.values()), 'lr': args.gain_lr, 'weight_decay': 0.0}])
+    clock = {'start': None}
+
+    def progress(n):  # By steps or by wall time, whichever is further along: the run stops at either cap.
+        elapsed = (time.time() - clock['start']) / (args.minutes * 60) if clock['start'] else 0.0
+        return min(1.0, max(n / args.steps, elapsed))
+    schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: min(1.0, (n + 1) / args.warmup) * (
+        0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress(n)))))
+    names = list(pair.models)
+    plan = {names[1]: [(names[0], names[1])] * 3 + [(names[1], names[1])],
+            names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
+    stream, log = prompts(), (args.out / 'log.jsonl').open('a')
+
+    def save(step, record):
+        log.write(json.dumps(record) + '\n')
+        log.flush()
+        print(json.dumps(record), flush=True)
+        torch.save({'state': hub.state_dict(), 'configs': saved['configs'], 'align': saved.get('align', False),
+                    'gains': {m: g.detach().cpu() for m, g in gains.items()}, 'step': step, 'stage': 2,
+                    'picker': record.get('picker')}, args.out / f'hub-{step}.pt')
+
+    hub.eval()
+    base = picker(pair, hub, gains, args.count)
+    save(0, {'step': 0, 'picker': base})
+    started, step, running, next_pick = time.time(), 0, [], 1
+    clock['start'] = started
+    while step < args.steps and time.time() - started < args.minutes * 60:
+        hub.train()
+        norms = {}
+        for target, pairs in plan.items():  # Gradients per target, then balance the shared part.
+            for source, tgt in pairs:
+                kind, prefix, rest = next(stream)
+                try:
+                    loss = loss_for(pair, hub, gains, source, tgt, kind, prefix, rest)
+                except ValueError:  # No clean split for a tokenizer.
+                    continue
+                if loss is None:
+                    continue
+                (loss / len(pairs)).backward()
+                running.append(loss.item())
+            norms[target] = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for p in shared]
+            for p in shared:
+                p.grad = None
+        sizes = {t: torch.sqrt(sum((g ** 2).sum() for g in grads)) for t, grads in norms.items()}
+        nu = sum(sizes.values()) / len(sizes)
+        for i, p in enumerate(shared):
+            p.grad = sum(norms[t][i] * nu / (sizes[t] + 1e-6) for t in norms) / len(norms)
+        torch.nn.utils.clip_grad_norm_(shared, 1.0)
+        torch.nn.utils.clip_grad_norm_(own, 1.0)
+        optimizer.step()
+        schedule.step()
+        optimizer.zero_grad(set_to_none=True)
+        for g in gains.values():
+            g.grad = None
+        step += 1
+        if step % 25 == 0:
+            print(json.dumps({'step': step, 'train': sum(running) / max(len(running), 1),
+                              'minutes': (time.time() - started) / 60}), flush=True)
+            running.clear()
+        if time.time() - started >= next_pick * args.minutes * 60 / args.picks:
+            next_pick += 1
+            hub.eval()
+            record = {'step': step, 'picker': picker(pair, hub, gains, args.count),
+                      'minutes': (time.time() - started) / 60}
+            save(step, record)
+            gain = record['picker']['mean'] - base['mean']
+            if next_pick == 2 and gain < 0.015 and record['picker']['race_kl'] >= base['race_kl']:
+                print(f'EARLY STOP: picker {gain:+.3f} and RACE KL not better', flush=True)
+                break
+    hub.eval()
+    save(step, {'step': step, 'picker': picker(pair, hub, gains, args.count), 'minutes': (time.time() - started) / 60})
+    print('STAGE2 DONE', flush=True)
+
+
+if __name__ == '__main__':
+    main()

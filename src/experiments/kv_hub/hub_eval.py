@@ -60,7 +60,7 @@ def run_suffix(model, cache, suffix, generate):
 
 
 @torch.no_grad()
-def hub_cache(pair, hub, source, target, prefix, zero_memory=False):
+def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None):
     model = pair.models[target]
     s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
     t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
@@ -77,7 +77,14 @@ def hub_cache(pair, hub, source, target, prefix, zero_memory=False):
         h = x[layer]
         if native is not None:
             h = torch.cat((native[layer][0].to(h), h[1:]))
-        cache.update(*kv_from_hidden(model, layer, h, positions), layer)
+        if gains is None:
+            cache.update(*kv_from_hidden(model, layer, h, positions), layer)
+        else:  # The gain applies to translated tokens only: a native BOS keeps its own K/V.
+            k, v = kv_from_hidden(model, layer, h, positions, gains[target][layer])
+            if native is not None:
+                nk, nv = kv_from_hidden(model, layer, h[:1], positions[:1])
+                k, v = torch.cat((nk, k[:, :, 1:]), 2), torch.cat((nv, v[:, :, 1:]), 2)
+            cache.update(k, v, layer)
     return cache
 
 
@@ -101,6 +108,7 @@ def main():
     hub = Hub(saved['configs'], align=saved.get('align', False)).to(device)
     hub.load_state_dict(saved['state'])
     hub.eval()
+    gains = {m: g.to(device) for m, g in saved['gains'].items()} if 'gains' in saved else None
     names = list(pair.models)
     directions = [(a, b) for a in names for b in names]
     results = {}
@@ -115,8 +123,8 @@ def main():
                 suffix = tokenizer(rest, add_special_tokens=False).input_ids
                 generate = labels is None
                 reference = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
-                translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix), suffix, generate)
-                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True), suffix, generate)
+                translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains), suffix, generate)
+                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True, gains), suffix, generate)
                 bos, _ = tokenize(tokenizer, '', 1)
                 bare = run_suffix(model, native_cache(pair, target, '') if bos else None, suffix, generate)
                 if generate:

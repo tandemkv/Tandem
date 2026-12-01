@@ -38,8 +38,11 @@ def rotate_half(x):
 
 
 @torch.no_grad()
-def kv_from_hidden(model, layer, x, positions):
-    """Rotated keys and values [1, kv heads, token, dim] for residual inputs x [token, hidden] at positions."""
+def kv_from_hidden(model, layer, x, positions, gain=None):
+    """Rotated keys and values [1, kv heads, token, dim] for residual inputs x [token, hidden] at positions.
+
+    gain, if given, is a log-scale [2, kv heads] applied to keys and values before RoPE (the stage-2 hub gains).
+    """
     block = model.model.layers[layer]
     attention, config = block.self_attn, model.config
     dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
@@ -48,6 +51,8 @@ def kv_from_hidden(model, layer, x, positions):
     v = attention.v_proj(h).view(len(x), -1, dim)
     if hasattr(attention, 'k_norm'):  # Qwen3 normalizes each key head before RoPE.
         k = attention.k_norm(k)
+    if gain is not None:
+        k, v = k * gain[0].exp()[:, None].to(k.dtype), v * gain[1].exp()[:, None].to(v.dtype)
     cos, sin = model.model.rotary_emb(k, positions[None])  # In the model dtype, exactly as the model applies it.
     k = k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]
     return k.transpose(0, 1)[None], v.transpose(0, 1)[None]
