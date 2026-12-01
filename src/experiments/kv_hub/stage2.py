@@ -28,8 +28,8 @@ from pathlib import Path
 import torch
 from transformers import DynamicCache
 
-from hub import Hub, Pair, alignment, latest_source, pre_rope, sampled_layers, tokenize
-from hub_eval import hub_cache, letter_ids, native_cache, run_suffix
+from hub import Hub, Pair, alignment, latest_source, pre_rope, tokenize
+from hub_eval import SENTENCE_END, first_sentence, hub_cache, letter_ids, native_cache, native_count, run_suffix
 from hub_kv import rotate_half
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
@@ -41,7 +41,7 @@ OWN = ('inputs.', 'seed.', 'mix.', 'film.', 'outputs.')  # Per-model hub paramet
 PREFIX, CONTINUATION, ANSWER = 1536, 64, 24
 
 
-def prompts(seed=20261201):
+def prompts(seed=20261201, words=1500):
     """An endless mix of (kind, prefix text, native text): QA .80 (Hotpot .35, SQuAD .25, RACE .20), WikiText .20."""
     fit, _ = train_cases()
     hotpot = [(c.prompt, c.split_at) for c in fit] + \
@@ -49,7 +49,7 @@ def prompts(seed=20261201):
              [(c.prompt, c.split_at) for c in bridge_train_cases(flipped=True)[:-300]]
     squad = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('squad-train', 30000)]
     race = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('race-train', 30000)]
-    wiki = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(8000)]
+    wiki = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(8000, words=words)]
     choose = random.Random(seed)
     for pool in (hotpot, squad, race, wiki):
         choose.shuffle(pool)
@@ -67,28 +67,28 @@ def prompts(seed=20261201):
             yield kind, prompt[:cut], prompt[cut:]
 
 
-def trainable_cache(pair, hub, gains, source, target, prefix):
-    """The hub's cache for the prefix with gradients to the hub and gains; a target BOS stays native."""
+def trainable_cache(pair, hub, gains, source, target, prefix, sink=0):
+    """The hub's cache for the prefix with gradients to the hub and gains; a BOS and `sink` tokens stay native."""
     model = pair.models[target]
     s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
     t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
     states = pair.states(source, s_ids)
-    picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+    picks = [states[i][0] for i in hub.picks(pair.models[source].config.num_hidden_layers)]
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
     last = latest_source(s_off, t_off)
     features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
     x = hub(source, target, picks, embeddings, last, features=features)
-    bos = t_off[0] == (0, 0)
-    native = pair.states(target, t_ids[:1]) if bos else None
+    n = native_count(t_off, sink)
+    native = pair.states(target, t_ids[:n]) if n else None
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
     for layer in range(model.config.num_hidden_layers):
         k, v = pre_rope(model, layer, x[layer])
         k, v = k * gains[target][layer, 0].exp()[:, None], v * gains[target][layer, 1].exp()[:, None]
-        if bos:
+        if n:
             with torch.no_grad():
                 nk, nv = pre_rope(model, layer, native[layer][0])
-            k, v = torch.cat((nk, k[1:])), torch.cat((nv, v[1:]))
+            k, v = torch.cat((nk, k[n:])), torch.cat((nv, v[n:]))
         k, v = k.to(model.dtype), v.to(model.dtype)
         cos, sin = model.model.rotary_emb(k, positions[None])
         k = k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]
@@ -102,15 +102,28 @@ def trim(tokenizer, text, limit):
     return text[:offsets[-1][1]] if offsets and offsets[-1][1] else text
 
 
-def loss_for(pair, hub, gains, source, target, kind, prefix, rest):
+def sentence_reply(tokenizer, reply):
+    """The greedy answer up to the end of its first sentence (Qwen3 states the span, then runs on)."""
+    for i in range(len(reply)):  # Look one token ahead, so '3' '.' '14' is not cut at the period.
+        text = tokenizer.decode(reply[:i + 1]).lstrip()
+        ahead = tokenizer.decode(reply[:i + 2]).lstrip() if i + 1 < len(reply) else text + ' '
+        end = SENTENCE_END.search(ahead)
+        if end and end.start() < len(text) and first_sentence(ahead):
+            return reply[:i + 1]
+    return reply
+
+
+def loss_for(pair, hub, gains, source, target, kind, prefix, rest, limit=PREFIX, sink=0, sentence=False):
     model, tokenizer = pair.models[target], pair.tokenizers[target]
-    prefix = trim(pair.tokenizers[source], trim(tokenizer, prefix, PREFIX), PREFIX)
+    prefix = trim(pair.tokenizers[source], trim(tokenizer, prefix, limit), limit)
     suffix = tokenizer(rest, add_special_tokens=False).input_ids
     with torch.no_grad():
         if kind == 'wiki':
             ids, answer = suffix[:CONTINUATION], None
         else:
             reply = run_suffix(model, native_cache(pair, target, prefix), suffix, True)
+            if sentence:
+                reply = sentence_reply(tokenizer, reply)
             if not reply:
                 return None
             ids, answer = suffix + reply[:-1], len(suffix) - 1
@@ -125,7 +138,7 @@ def loss_for(pair, hub, gains, source, target, kind, prefix, rest):
             middle = torch.logaddexp(t, base) - math.log(2)
             jsd = 0.5 * ((t.exp() * (t - middle)).sum(-1) + (base.exp() * (base - middle)).sum(-1))
             weights = 1 + 4 * jsd
-    cache, length = trainable_cache(pair, hub, gains, source, target, prefix)
+    cache, length = trainable_cache(pair, hub, gains, source, target, prefix, sink)
     pos = torch.arange(length, length + len(ids), device=model.device)
     student = model(input_ids=torch.tensor([ids], device=model.device), past_key_values=cache, cache_position=pos,
                     position_ids=pos[None]).logits[0].float().log_softmax(-1)
@@ -151,7 +164,7 @@ def calibrate(pair, hub, gains, stream, count):
             s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
             t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
             states, native = pair.states(source, s_ids), pair.states(target, t_ids)
-            picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+            picks = [states[i][0] for i in hub.picks(pair.models[source].config.num_hidden_layers)]
             last = latest_source(s_off, t_off)
             features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
             x = hub(source, target, picks, native[0][0], last, features=features)
@@ -170,7 +183,7 @@ def calibrate(pair, hub, gains, stream, count):
 
 
 @torch.no_grad()
-def picker(pair, hub, gains, count):
+def picker(pair, hub, gains, count, sink=0):
     """Cross-family agreement with the native target: RACE choice (and 4-choice KL), SQuAD-short first-line F1."""
     names, out = list(pair.models), {}
     for source, target in ((names[0], names[1]), (names[1], names[0])):
@@ -182,7 +195,7 @@ def picker(pair, hub, gains, count):
                 prefix, suffix = case.prompt[:cut], tokenizer(case.prompt[cut:], add_special_tokens=False).input_ids
                 generate = labels is None
                 ref = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
-                got = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains), suffix, generate)
+                got = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains, sink=sink), suffix, generate)
                 if generate:
                     first = [tokenizer.decode(ref).strip().split('\n')[0]]
                     scores.append(squad_scores(tokenizer.decode(got), first)[1])
@@ -214,6 +227,9 @@ def main():
     parser.add_argument('--stop-pick', type=int, default=1, help='Picker run that may early-stop a flat run')
     parser.add_argument('--stop-gain', type=float, default=0.015, help='Minimum picker gain over step 0 by then')
     parser.add_argument('--collapse', type=float, default=0.0, help='Stop at any picker run below this mean')
+    parser.add_argument('--prefix', type=int, default=PREFIX, help='Longest passage, in tokens')
+    parser.add_argument('--words', type=int, default=1500, help='Longest WikiText opening, in words')
+    parser.add_argument('--sentence', action='store_true', help='Fit teacher answers only to their first sentence')
     parser.add_argument('--seed', type=int, default=20261201, help='Prompt stream order (change it when resuming)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
@@ -221,8 +237,8 @@ def main():
     pair = Pair()
     device = next(iter(pair.models.values())).device
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
-    hub = Hub(saved['configs'], align=saved.get('align', False)).to(device)
-    hub.load_state_dict(saved['state'])
+    hub = Hub.load(saved, device)
+    sink = saved.get('sink', 0)
     gains = {m: torch.zeros(c.config.num_hidden_layers, 2, c.config.num_key_value_heads, device=device,
                             requires_grad=True) for m, c in pair.models.items()}
     with torch.no_grad():  # Continue from a stage-2 checkpoint's gains (the optimizer state starts fresh).
@@ -242,22 +258,23 @@ def main():
     names = list(pair.models)
     plan = {names[1]: [(names[0], names[1])] * 3 + [(names[1], names[1])],
             names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
-    stream, log = prompts(args.seed), (args.out / 'log.jsonl').open('a')
+    stream, log = prompts(args.seed, args.words), (args.out / 'log.jsonl').open('a')
 
     def save(step, record):
         log.write(json.dumps(record) + '\n')
         log.flush()
         print(json.dumps(record), flush=True)
         torch.save({'state': hub.state_dict(), 'configs': saved['configs'], 'align': saved.get('align', False),
+                    'shape': hub.shape, 'sink': sink,
                     'gains': {m: g.detach().cpu() for m, g in gains.items()}, 'step': step, 'stage': 2,
                     'picker': record.get('picker')}, args.out / f'hub-{step}.pt')
 
     hub.eval()
-    base = picker(pair, hub, gains, args.count)  # Uncalibrated: the early stop compares against this.
+    base = picker(pair, hub, gains, args.count, sink)  # Uncalibrated: the early stop compares against this.
     record = {'step': 0, 'picker': base}
     if args.calibrate:
         calibrate(pair, hub, gains, stream, args.calibrate)
-        record['calibrated'] = picker(pair, hub, gains, args.count)
+        record['calibrated'] = picker(pair, hub, gains, args.count, sink)
     save(0, record)
     started, step, running, next_pick = time.time(), 0, [], 1
     clock['start'] = started
@@ -268,7 +285,7 @@ def main():
             for source, tgt in pairs:
                 kind, prefix, rest = next(stream)
                 try:
-                    loss = loss_for(pair, hub, gains, source, tgt, kind, prefix, rest)
+                    loss = loss_for(pair, hub, gains, source, tgt, kind, prefix, rest, args.prefix, sink, args.sentence)
                 except ValueError:  # No clean split for a tokenizer.
                     continue
                 if loss is None:
@@ -297,7 +314,7 @@ def main():
         if time.time() - started >= next_pick * args.minutes * 60 / args.picks:
             next_pick += 1
             hub.eval()
-            record = {'step': step, 'picker': picker(pair, hub, gains, args.count),
+            record = {'step': step, 'picker': picker(pair, hub, gains, args.count, sink),
                       'minutes': (time.time() - started) / 60}
             save(step, record)
             gain = record['picker']['mean'] - base['mean']
@@ -308,7 +325,7 @@ def main():
                 print(f"EARLY STOP: picker {record['picker']['mean']:.3f} below {args.collapse}", flush=True)
                 break
     hub.eval()
-    save(step, {'step': step, 'picker': picker(pair, hub, gains, args.count), 'minutes': (time.time() - started) / 60})
+    save(step, {'step': step, 'picker': picker(pair, hub, gains, args.count, sink), 'minutes': (time.time() - started) / 60})
     print('STAGE2 DONE', flush=True)
 
 

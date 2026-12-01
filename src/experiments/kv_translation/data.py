@@ -68,8 +68,8 @@ WIKITEXT = ('Salesforce/wikitext', 'b08601e04326c79dfdd32d625aee71d232d685c3',
             'wikitext-103-raw-v1/train-00000-of-00002.parquet')
 
 
-def wiki_cases(count, seed=20261130):
-    """WikiText-103 train continuation prompts: an article opening of 300 to 1500 words, then 'Continue'."""
+def wiki_cases(count, seed=20261130, words=1500):
+    """WikiText-103 train continuation prompts: an article opening of 300 to `words` words, then 'Continue'."""
     lines = pq.read_table(hf_hub_download(WIKITEXT[0], WIKITEXT[2], repo_type='dataset',
                                           revision=WIKITEXT[1])).column('text').to_pylist()
     articles, current = [], []
@@ -84,10 +84,10 @@ def wiki_cases(count, seed=20261130):
     choose.shuffle(articles)
     cases = []
     for i, text in enumerate(articles):
-        words = text.split(' ')
-        if len(words) < 400:
+        tokens = text.split(' ')
+        if len(tokens) < 400:
             continue
-        passage = ' '.join(words[:choose.randint(300, min(1500, len(words) - 50))]).strip()
+        passage = ' '.join(tokens[:choose.randint(300, min(words, len(tokens) - 50))]).strip()
         cases.append(Case(f'wiki-{i}', f'Passage:\n{passage}\n\nQuestion: Continue the passage.\nAnswer:',
                           'Continue the passage.'))
         if len(cases) == count:

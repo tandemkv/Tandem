@@ -23,7 +23,7 @@ from pathlib import Path
 import torch
 from transformers import DynamicCache
 
-from hub import Hub, Pair, alignment, latest_source, sampled_layers, tokenize
+from hub import Hub, Pair, alignment, latest_source, tokenize
 from hub_kv import kv_from_hidden
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
@@ -67,31 +67,38 @@ def run_suffix(model, cache, suffix, generate):
     return tokens
 
 
+def native_count(offsets, sink=0, lead=0.0):
+    """Leading target tokens kept native: a BOS, at least `sink` tokens, and at least a `lead` share."""
+    return min(len(offsets), max(1 if offsets[0] == (0, 0) else 0, sink, round(lead * len(offsets))))
+
+
 @torch.no_grad()
-def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None):
+def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None, sink=0, lead=0.0):
+    """The target cache for prefix: the first native_count tokens native (exact, by causality), the rest from the hub."""
     model = pair.models[target]
     s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
     t_ids, t_off = tokenize(pair.tokenizers[target], prefix, 10 ** 6)
     states = pair.states(source, s_ids)
-    picks = [states[i][0] for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+    picks = [states[i][0] for i in hub.picks(pair.models[source].config.num_hidden_layers)]
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
     last = latest_source(s_off, t_off)
     features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
     x = hub(source, target, picks, embeddings, last, zero_memory, features)
-    native = pair.states(target, t_ids[:1]) if t_off[0] == (0, 0) else None  # A BOS stays native.
+    n = native_count(t_off, sink, lead)
+    native = pair.states(target, t_ids[:n]) if n else None
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
     for layer in range(model.config.num_hidden_layers):
         h = x[layer]
         if native is not None:
-            h = torch.cat((native[layer][0].to(h), h[1:]))
+            h = torch.cat((native[layer][0].to(h), h[n:]))
         if gains is None:
             cache.update(*kv_from_hidden(model, layer, h, positions), layer)
-        else:  # The gain applies to translated tokens only: a native BOS keeps its own K/V.
+        else:  # The gain applies to translated tokens only: native tokens keep their own K/V.
             k, v = kv_from_hidden(model, layer, h, positions, gains[target][layer])
             if native is not None:
-                nk, nv = kv_from_hidden(model, layer, h[:1], positions[:1])
-                k, v = torch.cat((nk, k[:, :, 1:]), 2), torch.cat((nv, v[:, :, 1:]), 2)
+                nk, nv = kv_from_hidden(model, layer, h[:n], positions[:n])
+                k, v = torch.cat((nk, k[:, :, n:]), 2), torch.cat((nv, v[:, :, n:]), 2)
             cache.update(k, v, layer)
     return cache
 
@@ -108,17 +115,19 @@ def main():
     parser.add_argument('--hub', type=Path, required=True)
     parser.add_argument('--count', type=int, default=200)
     parser.add_argument('--tasks', nargs='+', default=list(TASKS))
+    parser.add_argument('--sink', type=int, default=None, help='Leading tokens kept native (default: as trained)')
+    parser.add_argument('--lead', type=float, default=0.0, help='Share of the passage kept native')
+    parser.add_argument('--cross', action='store_true', help='Only the two cross-family directions')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     pair = Pair()
     device = next(iter(pair.models.values())).device
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
-    hub = Hub(saved['configs'], align=saved.get('align', False)).to(device)
-    hub.load_state_dict(saved['state'])
-    hub.eval()
+    hub = Hub.load(saved, device).eval()
+    sink = saved.get('sink', 0) if args.sink is None else args.sink
     gains = {m: g.to(device) for m, g in saved['gains'].items()} if 'gains' in saved else None
     names = list(pair.models)
-    directions = [(a, b) for a in names for b in names]
+    directions = [(a, b) for a in names for b in names if a != b or not args.cross]
     results = {}
     for task in args.tasks:
         cases = items(task, args.count)
@@ -132,8 +141,10 @@ def main():
                 suffix = tokenizer(rest, add_special_tokens=False).input_ids
                 generate = labels is None
                 reference = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
-                translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains), suffix, generate)
-                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True, gains), suffix, generate)
+                translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains, sink=sink,
+                                                           lead=args.lead), suffix, generate)
+                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True, gains, sink, args.lead),
+                                    suffix, generate)
                 bos, _ = tokenize(tokenizer, '', 1)
                 bare = run_suffix(model, native_cache(pair, target, '') if bos else None, suffix, generate)
                 if generate:

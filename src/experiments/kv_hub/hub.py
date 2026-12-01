@@ -37,9 +37,9 @@ from hub_kv import MODELS, kv_from_hidden, load, rotate_half
 WIDTH, SAMPLED, SLOTS, LATENT, WINDOW = 512, 8, 2, 8, 8
 
 
-def sampled_layers(count):
-    """Eight evenly spaced residual depths from the embeddings (0) to the last layer's output (count)."""
-    return [round(i * count / (SAMPLED - 1)) for i in range(SAMPLED)]
+def sampled_layers(count, sampled=SAMPLED):
+    """Evenly spaced residual depths from the embeddings (0) to the last layer's output (count)."""
+    return [round(i * count / (sampled - 1)) for i in range(sampled)]
 
 
 def local_index(last, window, device):
@@ -52,16 +52,16 @@ def local_index(last, window, device):
 class Attention(nn.Module):
     """Queries [N, q, d] attend to gathered keys [N, k, d] with a learned bias per head and key slot."""
 
-    def __init__(self, keys, heads=8):
+    def __init__(self, keys, width=WIDTH, heads=8):
         super().__init__()
-        self.heads = heads
-        self.norm, self.q, self.kv = nn.RMSNorm(WIDTH), nn.Linear(WIDTH, WIDTH, bias=False), nn.Linear(WIDTH, 2 * WIDTH, bias=False)
-        self.o = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.heads, self.width = heads, width
+        self.norm, self.q, self.kv = nn.RMSNorm(width), nn.Linear(width, width, bias=False), nn.Linear(width, 2 * width, bias=False)
+        self.o = nn.Linear(width, width, bias=False)
         self.bias = nn.Parameter(torch.zeros(heads, keys))
 
     def forward(self, x, memory, mask, extra=None):
         n, qn, _ = x.shape
-        h, d = self.heads, WIDTH // self.heads
+        h, d = self.heads, self.width // self.heads
         q = self.q(self.norm(x)).view(n, qn, h, d).transpose(1, 2)  # [N, H, q, d]
         k, v = self.kv(memory).chunk(2, -1)
         k, v = (t.view(n, -1, h, d).transpose(1, 2) for t in (k, v))  # [N, H, k, d]
@@ -69,13 +69,13 @@ class Attention(nn.Module):
         if extra is not None:  # [N, H, k]: a per-key bias computed outside, such as character alignment.
             logits = logits + extra[:, :, None, :]
         weights = logits.masked_fill(~mask[:, None, None, :], float('-inf')).softmax(-1).nan_to_num(0.0)
-        return x + self.o((weights @ v).transpose(1, 2).reshape(n, qn, WIDTH))
+        return x + self.o((weights @ v).transpose(1, 2).reshape(n, qn, self.width))
 
 
 class SwiGLU(nn.Module):
-    def __init__(self):
+    def __init__(self, width=WIDTH):
         super().__init__()
-        self.norm, self.up, self.down = nn.RMSNorm(WIDTH), nn.Linear(WIDTH, 6 * WIDTH, bias=False), nn.Linear(3 * WIDTH, WIDTH, bias=False)
+        self.norm, self.up, self.down = nn.RMSNorm(width), nn.Linear(width, 6 * width, bias=False), nn.Linear(3 * width, width, bias=False)
 
     def forward(self, x):
         a, b = self.up(self.norm(x)).chunk(2, -1)
@@ -85,32 +85,46 @@ class SwiGLU(nn.Module):
 def gather(states, index, mask):
     """states [M, s, d] gathered by index [N, w] into [N, w*s, d], with a matching mask [N, w*s]."""
     n, w = index.shape
-    return states[index].reshape(n, w * states.shape[1], WIDTH), mask[:, :, None].expand(n, w, states.shape[1]).reshape(n, -1)
+    return states[index].reshape(n, w * states.shape[1], states.shape[2]), mask[:, :, None].expand(n, w, states.shape[1]).reshape(n, -1)
 
 
 class Hub(nn.Module):
-    def __init__(self, configs, encoder_blocks=2, decoder_blocks=4, align=False):
+    def __init__(self, configs, encoder_blocks=2, decoder_blocks=4, align=False, width=WIDTH, sampled=SAMPLED,
+                 slots=SLOTS, latent=LATENT):
         super().__init__()
+        self.shape = {'width': width, 'sampled': sampled, 'slots': slots, 'latent': latent}  # Saved with the weights.
+        self.slots = slots
         self.align = nn.Linear(2, 8) if align else None  # Character overlap and offset -> cross-attention bias.
         self.names = list(configs)
-        self.inputs = nn.ModuleDict({m: nn.ModuleList(nn.Sequential(nn.RMSNorm(c['hidden']), nn.Linear(c['hidden'], WIDTH))
-                                                      for _ in range(SAMPLED)) for m, c in configs.items()})
-        self.pool = nn.Parameter(torch.zeros(SLOTS, SAMPLED))  # Softmax over sampled depths, per memory slot.
-        self.encoder = nn.ModuleList(nn.ModuleList((Attention(WINDOW * SLOTS), SwiGLU())) for _ in range(encoder_blocks))
-        self.seed = nn.ModuleDict({m: nn.Sequential(nn.RMSNorm(c['hidden']), nn.Linear(c['hidden'], WIDTH)) for m, c in configs.items()})
-        self.latent = nn.Parameter(torch.randn(LATENT, WIDTH) * 0.02)
-        self.decoder = nn.ModuleList(nn.ModuleList((Attention(WINDOW * LATENT), Attention(WINDOW * SLOTS), SwiGLU()))
-                                     for _ in range(decoder_blocks))
-        self.norm = nn.RMSNorm(WIDTH)
-        self.mix = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], LATENT)) for m, c in configs.items()})
-        self.film = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], 2, WIDTH)) for m, c in configs.items()})
-        self.outputs = nn.ModuleDict({m: nn.Linear(WIDTH, c['hidden']) for m, c in configs.items()})
+        self.inputs = nn.ModuleDict({m: nn.ModuleList(nn.Sequential(nn.RMSNorm(c['hidden']), nn.Linear(c['hidden'], width))
+                                                      for _ in range(sampled)) for m, c in configs.items()})
+        self.pool = nn.Parameter(torch.zeros(slots, sampled))  # Softmax over sampled depths, per memory slot.
+        self.encoder = nn.ModuleList(nn.ModuleList((Attention(WINDOW * slots, width), SwiGLU(width)))
+                                     for _ in range(encoder_blocks))
+        self.seed = nn.ModuleDict({m: nn.Sequential(nn.RMSNorm(c['hidden']), nn.Linear(c['hidden'], width)) for m, c in configs.items()})
+        self.latent = nn.Parameter(torch.randn(latent, width) * 0.02)
+        self.decoder = nn.ModuleList(nn.ModuleList((Attention(WINDOW * latent, width), Attention(WINDOW * slots, width),
+                                                    SwiGLU(width))) for _ in range(decoder_blocks))
+        self.norm = nn.RMSNorm(width)
+        self.mix = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], latent)) for m, c in configs.items()})
+        self.film = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], 2, width)) for m, c in configs.items()})
+        self.outputs = nn.ModuleDict({m: nn.Linear(width, c['hidden']) for m, c in configs.items()})
         for m in configs:
             nn.init.zeros_(self.outputs[m].weight)
             nn.init.zeros_(self.outputs[m].bias)
 
+    def picks(self, count):
+        """The source residual depths this hub reads, for a model with count layers."""
+        return sampled_layers(count, self.shape['sampled'])
+
+    @classmethod
+    def load(cls, saved, device):
+        hub = cls(saved['configs'], align=saved.get('align', False), **saved.get('shape', {})).to(device)
+        hub.load_state_dict(saved['state'])
+        return hub
+
     def memory(self, source, states):
-        """Source memory [S, slots, d] from sampled residual states [8, S, hidden]."""
+        """Source memory [S, slots, d] from sampled residual states [sampled, S, hidden]."""
         dtype = self.latent.dtype
         x = torch.stack([f(s.to(dtype)) for f, s in zip(self.inputs[source], states)], 1)  # [S, 8, d]
         x = torch.einsum('ps,nsd->npd', self.pool.softmax(-1), x)
@@ -136,7 +150,7 @@ class Hub(nn.Module):
         cross, cross_mask = local_index(last, WINDOW, y.device)
         extra = None
         if self.align is not None and features is not None:  # [N, W, 2] -> [N, H, W * slots]
-            extra = self.align(features.to(y.dtype)).permute(0, 2, 1).repeat_interleave(SLOTS, -1)
+            extra = self.align(features.to(y.dtype)).permute(0, 2, 1).repeat_interleave(self.slots, -1)
         for self_attention, cross_attention, mlp in self.decoder:
             keys, keep = gather(y, own, own_mask)
             y = self_attention(y, keys, keep)
@@ -179,12 +193,12 @@ def tokenize(tokenizer, text, limit):
     return ids[:limit], offsets[:limit]
 
 
-def passages(count, seed=20261201):
-    """Training text: WikiText-103 openings and SQuAD / RACE train passages from the v1 mix (no questions)."""
+def passages(count, seed=20261201, words=1500):
+    """Training text: WikiText-103 openings (up to `words` words) and SQuAD / RACE train passages (no questions)."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
     from data import wiki_cases
     from mcq import items
-    texts = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(count // 2)]
+    texts = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(count // 2, words=words)]
     for task in ('squad-train', 'race-train'):
         texts += [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c, _, _ in items(task, count // 4)]
     random.Random(seed).shuffle(texts)
@@ -222,12 +236,44 @@ def pre_rope(model, layer, x):
     return k.float(), attention.v_proj(h).view(len(x), -1, dim).float()
 
 
-def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropout=0.0):
+def rope(model, x, positions):
+    """x [token, heads, dim] rotated as the model does, in x's dtype."""
+    cos, sin = model.model.rotary_emb(x, positions[None])
+    return x * cos[0, :, None] + rotate_half(x) * sin[0, :, None]
+
+
+def queries(model, layer, x):
+    """Pre-RoPE native queries [token, heads, dim] from residual inputs x (Qwen3 normalizes each query head)."""
+    attention, config = model.model.layers[layer].self_attn, model.config
+    dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
+    q = attention.q_proj(model.model.layers[layer].input_layernorm(x.to(model.dtype))).view(len(x), -1, dim)
+    return (attention.q_norm(q) if hasattr(attention, 'q_norm') else q).float()
+
+
+def attention_error(q, k, v, nk, nv, picked):
+    """Per-head normalized error of causal attention outputs at picked query positions, hub K/V vs native."""
+    group = q.shape[1] // k.shape[1]
+    k, v, nk, nv = (t.repeat_interleave(group, 1) for t in (k, v, nk, nv))
+    q = q[picked]
+    allowed = torch.arange(len(k), device=k.device)[None] <= picked[:, None]  # [P, N]
+    outputs = []
+    for keys, values in ((k, v), (nk, nv)):
+        logits = torch.einsum('phd,nhd->hpn', q, keys) / math.sqrt(q.shape[-1])
+        weights = logits.masked_fill(~allowed[None], float('-inf')).softmax(-1)
+        outputs.append(torch.einsum('hpn,nhd->phd', weights, values))
+    scale = outputs[1].pow(2).mean((0, 2), keepdim=True).clamp(min=1e-6)
+    return ((outputs[0] - outputs[1]).pow(2) / scale).mean()
+
+
+def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropout=0.0, sink=0, attention=0.0,
+                probes=64):
+    """Per-head normalized pre-RoPE K/V error; with attention > 0, blended with attention-output error at
+    `probes` sampled native queries (the native K/V stand in at positions that stay native)."""
     tokens = {m: tokenize(pair.tokenizers[m], text, limit) for m in (source, target)}
     (s_ids, s_off), (t_ids, t_off) = tokens[source], tokens[target]
     source_states = pair.states(source, s_ids)
     target_states = pair.states(target, t_ids) if target != source else source_states
-    picks = sampled_layers(pair.models[source].config.num_hidden_layers)
+    picks = hub.picks(pair.models[source].config.num_hidden_layers)
     states = [source_states[i][0] for i in picks]
     model = pair.models[target]
     embeddings = target_states[0][0]
@@ -235,7 +281,11 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropo
     features = alignment(s_off, t_off, last, embeddings.device) if hub.align is not None else None
     predicted = hub(source, target, states, embeddings, last, zero_memory, features, dropout)
     keep = torch.tensor([o[1] > o[0] for o in t_off], device=embeddings.device)  # Skip BOS: it stays native.
-    total = 0.0
+    keep[:sink] = False  # And any native sink tokens.
+    positions = torch.arange(len(t_ids), device=embeddings.device)
+    candidates = positions[keep]
+    picked = candidates[torch.randperm(len(candidates), device=candidates.device)[:probes]].sort().values
+    total, probed = 0.0, 0.0
     for layer in range(model.config.num_hidden_layers):
         with torch.no_grad():
             k, v = pre_rope(model, layer, target_states[layer][0])
@@ -243,13 +293,23 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropo
         for a, b in ((pk, k), (pv, v)):
             scale = b[keep].pow(2).mean((0, 2), keepdim=True).clamp(min=1e-6)  # Per head.
             total = total + ((a[keep] - b[keep]).pow(2) / scale).mean()
-    return total / (2 * model.config.num_hidden_layers)
+        if attention and len(picked):
+            mask = keep[:, None, None]
+            pk, pv = torch.where(mask, pk, k), torch.where(mask, pv, v)
+            with torch.no_grad():
+                q = rope(model, queries(model, layer, target_states[layer][0]), positions)
+                nk = rope(model, k, positions)
+            probed = probed + attention_error(q, rope(model, pk, positions), pv, nk, v, picked)
+    layers = model.config.num_hidden_layers
+    if not attention:
+        return total / (2 * layers)
+    return (1 - attention) * total / (2 * layers) + attention * probed / layers
 
 
 def train(args):
     pair = Pair()
     device = next(iter(pair.models.values())).device
-    hub = Hub(pair.configs(), align=args.align).to(device)
+    hub = Hub(pair.configs(), align=args.align, **shape(args)).to(device)
     if args.resume:  # Continue stage 1 from a saved hub with a fresh schedule.
         hub.load_state_dict(torch.load(args.resume, map_location=device, weights_only=False)['state'])
     print(f'hub parameters {sum(p.numel() for p in hub.parameters()) / 1e6:.1f}M', flush=True)
@@ -257,7 +317,7 @@ def train(args):
     total = args.steps
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: min(1.0, (n + 1) / args.warmup) * (
         args.floor + (1 - args.floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, n / total)))))
-    texts = passages(args.texts)
+    texts = passages(args.texts, words=args.words)
     held, texts = texts[:args.held], texts[args.held:]
     names = list(MODELS)
     directions = [(names[0], names[1], 0.375), (names[1], names[0], 0.375), (names[0], names[0], 0.125), (names[1], names[1], 0.125)]
@@ -266,7 +326,9 @@ def train(args):
     def evaluate(zero_memory=False):
         hub.eval()
         with torch.no_grad():
-            return {f'{s}->{t}': sum(stage1_loss(pair, hub, s, t, x, args.limit, zero_memory).item() for x in held) / len(held)
+            torch.manual_seed(0)  # The same probe positions at every evaluation.
+            return {f'{s}->{t}': sum(stage1_loss(pair, hub, s, t, x, args.limit, zero_memory, sink=args.sink,
+                                                 attention=args.attention).item() for x in held) / len(held)
                     for s, t, _ in directions}
 
     if args.ablate:  # Held error with the source memory and without it, then stop.
@@ -284,7 +346,8 @@ def train(args):
             if u < edge:
                 break
         hub.train()
-        loss = stage1_loss(pair, hub, s, t, texts[step % len(texts)], args.limit, dropout=args.dropout)
+        loss = stage1_loss(pair, hub, s, t, texts[step % len(texts)], args.limit, dropout=args.dropout, sink=args.sink,
+                           attention=args.attention)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(hub.parameters(), 1.0)
         optimizer.step()
@@ -300,7 +363,7 @@ def train(args):
             log.write(json.dumps(record) + '\n')
             log.flush()
             torch.save({'state': hub.state_dict(), 'configs': pair.configs(), 'models': MODELS, 'step': step,
-                        'align': args.align, 'dropout': args.dropout},
+                        'align': args.align, 'dropout': args.dropout, 'shape': hub.shape, 'sink': args.sink},
                        args.out / 'hub.pt')
     print('TRAIN DONE', flush=True)
 
@@ -309,7 +372,7 @@ def train(args):
 def speed(args):
     pair = Pair()
     device = next(iter(pair.models.values())).device
-    hub = Hub(pair.configs()).to(device, torch.bfloat16).eval()
+    hub = Hub(pair.configs(), align=args.align, **shape(args)).to(device, torch.bfloat16).eval()
     text = ' '.join(passages(400))  # Long enough for any length.
     names = list(MODELS)
 
@@ -330,7 +393,9 @@ def speed(args):
         t_ids, t_off = tokenize(pair.tokenizers[target], text, args.length)
         suffix = pair.tokenizers[target]('\nQuestion: What is this about?\nAnswer:', add_special_tokens=False).input_ids
         states = pair.states(source, s_ids)
-        picks = [states[i][0].to(torch.bfloat16) for i in sampled_layers(pair.models[source].config.num_hidden_layers)]
+        picks = [states[i][0].to(torch.bfloat16) for i in hub.picks(pair.models[source].config.num_hidden_layers)]
+        features = alignment(s_off, t_off, latest_source(s_off, t_off), device) if args.align else None
+        lead = max(args.sink, round(args.lead * len(t_ids)), 1 if t_off[0] == (0, 0) else 0)
         last = latest_source(s_off, t_off)
         embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=device))
         positions = torch.arange(len(t_ids), device=device)
@@ -338,23 +403,37 @@ def speed(args):
         def native():
             model(input_ids=torch.tensor([t_ids + suffix], device=device), logits_to_keep=1)
 
-        def hubbed():
-            x = hub(source, target, picks, embeddings, last)
+        def hubbed():  # Native prefill of the lead tokens (if any), the hub for the rest.
+            x = hub(source, target, picks, embeddings, last, features=features)
+            native = pair.states(target, t_ids[:lead]) if lead else None
             cache = DynamicCache(config=model.config)
             for layer in range(model.config.num_hidden_layers):
-                cache.update(*kv_from_hidden(model, layer, x[layer], positions), layer)
+                h = torch.cat((native[layer][0].to(x.dtype), x[layer][lead:])) if lead else x[layer]
+                cache.update(*kv_from_hidden(model, layer, h, positions), layer)
             pos = torch.arange(len(t_ids), len(t_ids) + len(suffix), device=device)
             model(input_ids=torch.tensor([suffix], device=device), past_key_values=cache, cache_position=pos,
                   position_ids=pos[None], logits_to_keep=1)
         n, h = timed(native), timed(hubbed)
         memory = torch.cuda.max_memory_allocated() / 2 ** 30
-        print(json.dumps({'source': source, 'target': target, 'tokens': len(t_ids), 'native_ms': n, 'hub_ms': h,
+        print(json.dumps({'source': source, 'target': target, 'tokens': len(t_ids), 'lead': lead, 'native_ms': n, 'hub_ms': h,
                           'speedup': n / h, 'peak_gb': memory}), flush=True)
+
+
+def shape(args):
+    return {'width': args.width, 'sampled': args.sampled, 'slots': args.slots, 'latent': args.latent}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('speed', 'train'))
+    parser.add_argument('--width', type=int, default=WIDTH)
+    parser.add_argument('--sampled', type=int, default=SAMPLED, help='Source depths read')
+    parser.add_argument('--slots', type=int, default=SLOTS, help='Memory slots per source token')
+    parser.add_argument('--latent', type=int, default=LATENT, help='Decoder slots per target token')
+    parser.add_argument('--sink', type=int, default=0, help='Leading target tokens kept native (BOS always is)')
+    parser.add_argument('--lead', type=float, default=0.0, help='speed: share of the passage kept native')
+    parser.add_argument('--attention', type=float, default=0.0, help='Weight of the attention-output error (0: K/V only)')
+    parser.add_argument('--words', type=int, default=1500, help='Longest WikiText opening, in words')
     parser.add_argument('--resume', type=Path, help='Start from this hub.pt')
     parser.add_argument('--dropout', type=float, default=0.0, help='Share of target token embeddings hidden in training')
     parser.add_argument('--align', action='store_true', help='Character alignment bias in cross-attention')
