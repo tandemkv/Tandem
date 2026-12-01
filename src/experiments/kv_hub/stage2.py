@@ -211,6 +211,9 @@ def main():
     parser.add_argument('--warmup', type=int, default=50)
     parser.add_argument('--picks', type=int, default=3, help='Picker runs during training, evenly spaced in time')
     parser.add_argument('--count', type=int, default=100, help='Picker rows per task and direction')
+    parser.add_argument('--stop-pick', type=int, default=1, help='Picker run that may early-stop a flat run')
+    parser.add_argument('--stop-gain', type=float, default=0.015, help='Minimum picker gain over step 0 by then')
+    parser.add_argument('--collapse', type=float, default=0.0, help='Stop at any picker run below this mean')
     parser.add_argument('--seed', type=int, default=20261201, help='Prompt stream order (change it when resuming)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
@@ -298,8 +301,11 @@ def main():
                       'minutes': (time.time() - started) / 60}
             save(step, record)
             gain = record['picker']['mean'] - base['mean']
-            if next_pick == 2 and gain < 0.015 and record['picker']['race_kl'] >= base['race_kl']:
+            if next_pick == args.stop_pick + 1 and gain < args.stop_gain and record['picker']['race_kl'] >= base['race_kl']:
                 print(f'EARLY STOP: picker {gain:+.3f} and RACE KL not better', flush=True)
+                break
+            if record['picker']['mean'] < args.collapse:
+                print(f"EARLY STOP: picker {record['picker']['mean']:.3f} below {args.collapse}", flush=True)
                 break
     hub.eval()
     save(step, {'step': step, 'picker': picker(pair, hub, gains, args.count), 'minutes': (time.time() - started) / 60})
