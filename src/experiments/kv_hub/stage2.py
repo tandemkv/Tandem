@@ -205,7 +205,7 @@ def main():
     parser.add_argument('--hub', type=Path, required=True, help='Stage-1 hub.pt')
     parser.add_argument('--lr', type=float, default=4e-5)
     parser.add_argument('--gain-lr', type=float, default=2e-3)
-    parser.add_argument('--calibrate', type=int, default=24, help='Passages for the RMS init of the gains (0: none)')
+    parser.add_argument('--calibrate', type=int, default=0, help='Passages for an RMS init of the key gains (0: none)')
     parser.add_argument('--steps', type=int, default=3000, help='Optimizer steps (8 prompts each)')
     parser.add_argument('--minutes', type=float, default=90)
     parser.add_argument('--warmup', type=int, default=50)
