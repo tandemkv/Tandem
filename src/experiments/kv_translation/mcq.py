@@ -40,11 +40,21 @@ TASKS = {  # name: (dataset, revision, file)
     'quality': ('emozilla/quality', '7142df0407e16a99e5cda9188edc7db01e8c151a',
                 'data/validation-00000-of-00001-77baeb9538209706.parquet'),
     'squad': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/validation-00000-of-00001.parquet'),
-    # Train splits, for training prompts only.
+    'squad-short': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f',
+                    'plain_text/validation-00000-of-00001.parquet'),
+    'drop': ('ucinlp/drop', '95cda593fae71b60b5b19f82de3fcf3298c1239c', 'data/validation-00000-of-00001.parquet'),
+    # Train splits, for training prompts and held-out selection probes only.
+    'squad-short-train': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f',
+                          'plain_text/train-00000-of-00001.parquet'),
     'race-train': ('ehovy/race', '2fec9fd81f1dc971569a9b729c43f2f0e6436637', 'high/train-00000-of-00001.parquet'),
     'squad-train': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/train-00000-of-00001.parquet'),
 }
 LETTERS = 'ABCD'
+EXTRACTIVE = {  # Generated answers scored by token F1; the cue asks for a short answer.
+    'squad': 'Answer with a short phrase from the passage.',
+    'squad-short': 'Answer with only the exact short span from the passage, nothing else.',
+    'drop': 'Answer with only a short span from the passage or a number, nothing else.',
+}
 
 
 def items(task, count, seed=20261129):
@@ -54,10 +64,12 @@ def items(task, count, seed=20261129):
     random.Random(seed).shuffle(rows)
     out, kind = [], task.removesuffix('-train')
     for i, row in enumerate(rows[:count]):
-        if kind == 'squad':  # Extractive: generated, scored by exact match and token F1 against the gold spans.
-            prompt = (f"Passage:\n{row['context'].strip()}\n\nQuestion: {row['question'].strip()}\n"
-                      "Answer with a short phrase from the passage.\nAnswer:")
-            out.append((Case(f'{task}-{i}', prompt, row['question']), None, list(row['answers']['text'])))
+        if kind in EXTRACTIVE:  # Generated, scored by exact match and token F1 against the gold spans.
+            passage = row['passage'] if kind == 'drop' else row['context']
+            golds = list(row['answers_spans']['spans']) if kind == 'drop' else list(row['answers']['text'])
+            prompt = (f"Passage:\n{passage.strip()}\n\nQuestion: {row['question'].strip()}\n"
+                      f"{EXTRACTIVE[kind]}\nAnswer:")
+            out.append((Case(f'{task}-{i}', prompt, row['question']), None, golds))
             continue
         if kind == 'boolq':
             passage, labels, gold = row['passage'], [' yes', ' no'], 0 if row['answer'] in (True, 'True') else 1
@@ -144,9 +156,14 @@ def main():
             stream.flush()
             print(f'{i}/{args.count} {case.id}', flush=True)
     summary = {'task': args.task, 'cases': len(rows)}
-    if args.task == 'squad':
+    if args.task in EXTRACTIVE:
         for name in args.conditions:
             summary[name] = {k: sum(r['conditions'][name][k] for r in rows) / len(rows) for k in ('em', 'f1')}
+            if 'native' in args.conditions:  # Agreement with native: its first line as the only reference.
+                pairs = [squad_scores(r['conditions'][name]['answer'],
+                                      [r['conditions']['native']['answer'].strip().split('\n')[0]]) for r in rows]
+                summary[name] |= {'em_vs_native': sum(e for e, _ in pairs) / len(rows),
+                                  'f1_vs_native': sum(f for _, f in pairs) / len(rows)}
         base, floor = summary.get('native'), summary.get('question_only')
         for name in args.conditions:
             if base:
