@@ -125,7 +125,8 @@ def main():
     parser.add_argument('--rows-out', type=Path, help='JSONL of generated answers (native, hub, bare, zeroed)')
     args = parser.parse_args()
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
-    pair = Pair(list(saved['configs']))
+    wanted = {m for p in args.pairs for m in p.split(':')} if args.pairs else set(saved['configs'])
+    pair = Pair([m for m in saved['configs'] if m in wanted])  # Load only the models these directions need.
     device = next(iter(pair.models.values())).device
     hub = Hub.load(saved, device).eval()
     sink = saved.get('sink', 0) if args.sink is None else args.sink
