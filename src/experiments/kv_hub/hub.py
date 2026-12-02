@@ -152,7 +152,14 @@ class Hub(nn.Module):
             x = mlp(attention(x, keys, keep))
         return x
 
-    def forward(self, source, target, states, embeddings, last, zero_memory=False, features=None, dropout=0.0):
+    def mixed(self, target, y):
+        """Per-layer decoder features [layer, N, d] for the target, from normalized slots y [N, latent, d]."""
+        mixed = torch.einsum('lk,nkd->lnd', self.mix[target].softmax(-1), y)
+        scale, shift = self.film[target].unbind(1)
+        return mixed * (1 + scale[:, None]) + shift[:, None]
+
+    def forward(self, source, target, states, embeddings, last, zero_memory=False, features=None, dropout=0.0,
+                slots_only=False):
         """Per-layer residual inputs [layer, N, hidden] for target tokens; last[t] = latest source token for t.
 
         zero_memory replaces the source memory with zeros: what the target side alone predicts.
@@ -174,10 +181,9 @@ class Hub(nn.Module):
             y = self_attention(y, keys, keep)
             keys, keep = gather(memory, cross, cross_mask)
             y = mlp(cross_attention(y, keys, keep, extra))
-        y = self.norm(y)
-        mixed = torch.einsum('lk,nkd->lnd', self.mix[target].softmax(-1), y)
-        scale, shift = self.film[target].unbind(1)
-        mixed = mixed * (1 + scale[:, None]) + shift[:, None]
+        if slots_only:  # The normalized decoder slots [N, latent, d], before the per-model mix and projection.
+            return self.norm(y)
+        mixed = self.mixed(target, self.norm(y))
         if target in self.layer_outputs:
             return e[None] + torch.bmm(mixed, self.layer_outputs[target]) + self.layer_biases[target]
         return e[None] + self.outputs[target](mixed)  # Residual around the token embedding.

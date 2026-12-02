@@ -25,6 +25,7 @@ MODELS = {  # name: (repo, revision)
     'llama': ('meta-llama/Llama-3.1-8B-Instruct', '0e9e39f249a16976918f6564b8830bc894c89659'),  # Gated.
     'olmo': ('allenai/OLMo-2-1124-7B-Instruct', '470b1fba1ae01581f270116362ee4aa1b97f4c84'),
     'glm': ('zai-org/glm-4-9b-chat-hf', '8599336fc6c125203efb2360bfaf4c80eef1d1bf'),
+    'qwen3_14b': ('Qwen/Qwen3-14B', '40c069824f4251a91eefaf281ebe4c544efd3e18'),  # Same tokenizer as Qwen3-4B.
 }
 
 
