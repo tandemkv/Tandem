@@ -70,9 +70,11 @@ def kv_from_hidden(model, layer, x, positions, gain=None):
     k, v = project(model, layer, x, 'k'), project(model, layer, x, 'v')
     if gain is not None:
         k, v = k * gain[0].exp()[:, None].to(k.dtype), v * gain[1].exp()[:, None].to(v.dtype)
-    cos, sin = model.model.rotary_emb(k, positions[None])  # In the model dtype, exactly as the model applies it.
-    k = k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]
-    return k.transpose(0, 1)[None], v.transpose(0, 1)[None]
+    # As the model applies RoPE: Qwen3, Mistral and Llama rotate in the model dtype; OLMo-2's rotary embedding
+    # returns float32, rotates in float32 and casts back.
+    cos, sin = model.model.rotary_emb(k, positions[None])
+    k = (k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]).to(model.dtype)
+    return k.transpose(0, 1)[None], v.to(model.dtype).transpose(0, 1)[None]
 
 
 @torch.no_grad()

@@ -93,7 +93,7 @@ def trainable_cache(pair, hub, gains, source, target, prefix, sink=0, lead=0.0):
             k, v = torch.cat((nk, k[n:])), torch.cat((nv, v[n:]))
         k, v = k.to(model.dtype), v.to(model.dtype)
         cos, sin = model.model.rotary_emb(k, positions[None])
-        k = k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]
+        k = (k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]).to(model.dtype)  # OLMo-2 rotates in float32.
         cache.update(k.transpose(0, 1)[None], v.transpose(0, 1)[None], layer)
     return cache, len(t_ids)
 
