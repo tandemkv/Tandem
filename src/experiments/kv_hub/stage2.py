@@ -67,7 +67,7 @@ def prompts(seed=20261201, words=1500):
             yield kind, prompt[:cut], prompt[cut:]
 
 
-def trainable_cache(pair, hub, gains, source, target, prefix, sink=0):
+def trainable_cache(pair, hub, gains, source, target, prefix, sink=0, lead=0.0):
     """The hub's cache for the prefix with gradients to the hub and gains; a BOS and `sink` tokens stay native."""
     model = pair.models[target]
     s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
@@ -78,7 +78,7 @@ def trainable_cache(pair, hub, gains, source, target, prefix, sink=0):
     last = latest_source(s_off, t_off)
     features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
     x = hub(source, target, picks, embeddings, last, features=features)
-    n = native_count(t_off, sink)
+    n = native_count(t_off, sink, lead)
     native = pair.states(target, t_ids[:n]) if n else None
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
@@ -113,7 +113,7 @@ def sentence_reply(tokenizer, reply):
     return reply
 
 
-def loss_for(pair, hub, gains, source, target, kind, prefix, rest, limit=PREFIX, sink=0, sentence=False):
+def loss_for(pair, hub, gains, source, target, kind, prefix, rest, limit=PREFIX, sink=0, sentence=False, lead=0.0):
     model, tokenizer = pair.models[target], pair.tokenizers[target]
     prefix = trim(pair.tokenizers[source], trim(tokenizer, prefix, limit), limit)
     suffix = tokenizer(rest, add_special_tokens=False).input_ids
@@ -138,7 +138,7 @@ def loss_for(pair, hub, gains, source, target, kind, prefix, rest, limit=PREFIX,
             middle = torch.logaddexp(t, base) - math.log(2)
             jsd = 0.5 * ((t.exp() * (t - middle)).sum(-1) + (base.exp() * (base - middle)).sum(-1))
             weights = 1 + 4 * jsd
-    cache, length = trainable_cache(pair, hub, gains, source, target, prefix, sink)
+    cache, length = trainable_cache(pair, hub, gains, source, target, prefix, sink, lead)
     pos = torch.arange(length, length + len(ids), device=model.device)
     student = model(input_ids=torch.tensor([ids], device=model.device), past_key_values=cache, cache_position=pos,
                     position_ids=pos[None]).logits[0].float().log_softmax(-1)
@@ -230,6 +230,8 @@ def main():
     parser.add_argument('--prefix', type=int, default=PREFIX, help='Longest passage, in tokens')
     parser.add_argument('--words', type=int, default=1500, help='Longest WikiText opening, in words')
     parser.add_argument('--sentence', action='store_true', help='Fit teacher answers only to their first sentence')
+    parser.add_argument('--leads', type=float, nargs='+', default=[0.0],
+                        help='Native-lead shares, one drawn per prompt (e.g. 0 0 .15 .25)')
     parser.add_argument('--seed', type=int, default=20261201, help='Prompt stream order (change it when resuming)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
@@ -258,6 +260,7 @@ def main():
     names = list(pair.models)
     plan = {names[1]: [(names[0], names[1])] * 3 + [(names[1], names[1])],
             names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
+    draw = random.Random(args.seed + 1)
     stream, log = prompts(args.seed, args.words), (args.out / 'log.jsonl').open('a')
 
     def save(step, record):
@@ -284,8 +287,10 @@ def main():
         for target, pairs in plan.items():  # Gradients per target, then balance the shared part.
             for source, tgt in pairs:
                 kind, prefix, rest = next(stream)
+                lead = draw.choice(args.leads)
                 try:
-                    loss = loss_for(pair, hub, gains, source, tgt, kind, prefix, rest, args.prefix, sink, args.sentence)
+                    loss = loss_for(pair, hub, gains, source, tgt, kind, prefix, rest, args.prefix, sink, args.sentence,
+                                    lead)
                 except ValueError:  # No clean split for a tokenizer.
                     continue
                 if loss is None:
