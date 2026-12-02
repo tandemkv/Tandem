@@ -90,10 +90,10 @@ def gather(states, index, mask):
 
 class Hub(nn.Module):
     def __init__(self, configs, encoder_blocks=2, decoder_blocks=4, align=False, width=WIDTH, sampled=SAMPLED,
-                 slots=SLOTS, latent=LATENT, layered=()):
+                 slots=SLOTS, latent=LATENT, layered=(), direct=None):
         super().__init__()
         self.shape = {'width': width, 'sampled': sampled, 'slots': slots, 'latent': latent,  # Saved with the weights.
-                      'layered': list(layered)}
+                      'layered': list(layered), 'direct': dict(direct or {})}
         self.slots = slots
         self.align = nn.Linear(2, 8) if align else None  # Character overlap and offset -> cross-attention bias.
         self.names = list(configs)
@@ -118,6 +118,16 @@ class Hub(nn.Module):
                                                for m in layered})
         self.layer_biases = nn.ParameterDict({m: nn.Parameter(torch.zeros(configs[m]['layers'], 1, configs[m]['hidden']))
                                               for m in layered})
+        # `direct` models get pre-RoPE K/V straight from the decoder slots and seed: a rank-r linear map, then a
+        # per-(layer, K/V, head) affine rescale around the native mean. {model: {'rank', 'heads', 'dim'}}.
+        features = latent * width + width + 1
+        self.direct_u = nn.ParameterDict({m: nn.Parameter(torch.zeros(features, d['rank'])) for m, d in self.shape['direct'].items()})
+        self.direct_v = nn.ParameterDict({m: nn.Parameter(torch.zeros(d['rank'], configs[m]['layers'] * 2 * d['heads'] * d['dim']))
+                                          for m, d in self.shape['direct'].items()})
+        self.direct_mu = nn.ParameterDict({m: nn.Parameter(torch.zeros(configs[m]['layers'], 2, d['heads'], d['dim']))
+                                           for m, d in self.shape['direct'].items()})
+        self.direct_scale = nn.ParameterDict({m: nn.Parameter(torch.ones(configs[m]['layers'], 2, d['heads']))
+                                              for m, d in self.shape['direct'].items()})
 
     def picks(self, count):
         """The source residual depths this hub reads, for a model with count layers."""
@@ -126,7 +136,8 @@ class Hub(nn.Module):
     def owned(self, name, model):
         """Whether parameter `name` belongs to `model` alone (its input, seed, mix, FiLM and output layers)."""
         return any(name.startswith(f'{part}.{model}.') or name == f'{part}.{model}'
-                   for part in ('inputs', 'seed', 'mix', 'film', 'outputs', 'layer_outputs', 'layer_biases'))
+                   for part in ('inputs', 'seed', 'mix', 'film', 'outputs', 'layer_outputs', 'layer_biases',
+                                'direct_u', 'direct_v', 'direct_mu', 'direct_scale'))
 
     def onboard(self, state, new):
         """Load a trained hub without `new`, then train only `new`'s own layers: the rest stays bit-identical."""
@@ -151,6 +162,20 @@ class Hub(nn.Module):
             keys, keep = gather(x, index, mask)
             x = mlp(attention(x, keys, keep))
         return x
+
+    def features(self, target, slots, embeddings):
+        """Per-token features for a direct model: flattened decoder slots, its seed, and a bias column."""
+        seed = self.seed[target](embeddings.to(self.latent.dtype))
+        return torch.cat((slots.flatten(1), seed, torch.ones(len(seed), 1, device=seed.device, dtype=seed.dtype)), 1)
+
+    def direct_kv(self, target, features, scale=None):
+        """Pre-RoPE keys and values [layer, 2, N, heads, dim] for a direct model."""
+        mu = self.direct_mu[target]
+        layers, _, heads, dim = mu.shape
+        y = (features @ self.direct_u[target]) @ self.direct_v[target]
+        y = y.view(len(features), layers, 2, heads, dim).permute(1, 2, 0, 3, 4)
+        scale = self.direct_scale[target] if scale is None else scale
+        return mu[:, :, None] + scale[:, :, None, :, None] * (y - mu[:, :, None])
 
     def mixed(self, target, y):
         """Per-layer decoder features [layer, N, d] for the target, from normalized slots y [N, latent, d]."""

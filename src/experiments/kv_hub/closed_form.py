@@ -29,6 +29,7 @@ import torch
 import torch.nn.functional as F
 
 from hub import Hub, Pair, latest_source, passages, tokenize
+from hub_kv import project
 from hub_eval import hub_cache, letter_ids, native_cache, run_suffix
 from stage2 import reserved
 
@@ -57,6 +58,90 @@ def normed(x):
     return F.rms_norm(x.float(), (x.shape[-1],))
 
 
+def kv_targets(model, states, keep):
+    """Native pre-RoPE K/V of every layer, flattened per token as [layer, K/V, head, dim]."""
+    return torch.cat([torch.cat((project(model, layer, states[layer][0], 'k').float().flatten(1),
+                                 project(model, layer, states[layer][0], 'v').float().flatten(1)), 1)[keep]
+                      for layer in range(model.config.num_hidden_layers)], 1)
+
+
+@torch.no_grad()
+def fit_direct(args, pair, hub, texts, aligned, anchor_picks, saved, configs, started):
+    """Ridge from decoder slots + seed to every layer's pre-RoPE K/V at once, truncated to a rank, then per-head
+    rescaling around the native mean by (native RMS / fitted RMS) ** gamma, with gamma for K and V chosen by the
+    native model's own answer-token KL on reserved SQuAD train rows."""
+    model, tokenizer = pair.models[args.new], pair.tokenizers[args.new]
+    mu = hub.direct_mu[args.new]
+    layers, _, heads, dim = mu.shape
+    size = hub.direct_u[args.new].shape[0] - 1
+    ridge = Ridge(size, layers * 2 * heads * dim, mu.device)
+    total, squares, count = 0.0, 0.0, 0
+    for text in texts:
+        a_states, n_states, _, _, last, keep = aligned(text)
+        slots = hub(args.anchor, args.new, [a_states[i][0] for i in anchor_picks], n_states[0][0].float(), last,
+                    slots_only=True)
+        z = hub.features(args.new, slots, n_states[0][0].float())[keep][:, :-1]
+        y = kv_targets(model, n_states, keep)
+        ridge.add(z, y)
+        total, squares, count = total + y.double().sum(0), squares + y.double().pow(2).sum(0), count + len(y)
+    weight, bias = ridge.solve(args.ridge)  # [out, in], [out]
+    full = torch.cat((weight.T, bias[None]), 0)  # [in + 1, out]
+    u, s, vh = torch.linalg.svd(full, full_matrices=False)
+    hub.direct_u[args.new].copy_(u[:, :args.rank] * s[:args.rank])
+    hub.direct_v[args.new].copy_(vh[:args.rank])
+    mean = (total / count).float().view(layers, 2, heads, dim)
+    mu.copy_(mean)
+    native_rms = ((squares / count).float().view(layers, 2, heads, dim) - mean.pow(2)).clamp(min=0).mean(-1).sqrt()
+    # The fitted map's own centered RMS per head, on a quarter of the passages.
+    fit_sq, fit_count = 0.0, 0
+    for text in texts[:max(1, len(texts) // 4)]:
+        a_states, n_states, _, _, last, keep = aligned(text)
+        slots = hub(args.anchor, args.new, [a_states[i][0] for i in anchor_picks], n_states[0][0].float(), last,
+                    slots_only=True)
+        y = hub.direct_kv(args.new, hub.features(args.new, slots, n_states[0][0].float())[keep],
+                          torch.ones_like(hub.direct_scale[args.new]))  # [layer, 2, N, head, dim]
+        fit_sq, fit_count = fit_sq + (y - mu[:, :, None]).pow(2).sum(2).double(), fit_count + y.shape[2]
+    fitted_rms = (fit_sq / fit_count).float().mean(-1).sqrt()
+    ratio = native_rms / fitted_rms.clamp(min=1e-6)
+    fitted = (time.time() - started) / 60
+
+    # Answer-token KL of the native model with the hub cache vs its own, on reserved SQuAD train rows.
+    rows = []
+    for case, _, _ in reserved('squad-short', args.rows):
+        cut = case.prompt.rfind('\n\nQuestion: ')
+        prefix, suffix = case.prompt[:cut], tokenizer(case.prompt[cut:], add_special_tokens=False).input_ids
+        reply = run_suffix(model, native_cache(pair, args.new, prefix), suffix, True)
+        if not reply:
+            continue
+        ids = suffix + reply[:-1]
+        prefix_ids, _ = tokenize(tokenizer, prefix, 10 ** 6)
+        teacher = model(input_ids=torch.tensor([prefix_ids + ids], device=model.device)).logits[0, len(prefix_ids):]
+        rows.append((prefix, ids, len(suffix) - 1, teacher.float().log_softmax(-1)))
+    grid = {}
+    for gk, gv in itertools.product((0.0, 0.35, 0.6, 0.8, 1.0), repeat=2):
+        hub.direct_scale[args.new].copy_(torch.stack((ratio[:, 0] ** gk, ratio[:, 1] ** gv), 1))
+        kls = []
+        for prefix, ids, start, teacher in rows:
+            cache = hub_cache(pair, hub, args.anchor, args.new, prefix)
+            length = cache.get_seq_length()
+            pos = torch.arange(length, length + len(ids), device=model.device)
+            student = model(input_ids=torch.tensor([ids], device=model.device), past_key_values=cache,
+                            cache_position=pos, position_ids=pos[None]).logits[0].float().log_softmax(-1)
+            kls.append((teacher.exp() * (teacher - student)).sum(-1)[start:].mean().item())
+        grid[f'{gk},{gv}'] = sum(kls) / len(kls)
+    best = min(grid, key=grid.get)
+    gk, gv = map(float, best.split(','))
+    hub.direct_scale[args.new].copy_(torch.stack((ratio[:, 0] ** gk, ratio[:, 1] ** gv), 1))
+    record = {'fit_minutes': fitted, 'total_minutes': (time.time() - started) / 60, 'grid': grid, 'gamma': best,
+              'rank': args.rank, 'kept_energy': float(s[:args.rank].pow(2).sum() / s.pow(2).sum()),
+              'rms_ratio_mean': ratio.mean(dim=(0, 2)).tolist(), 'passages': args.passages, 'anchor': args.anchor}
+    print(json.dumps(record), flush=True)
+    gains = {m: g for m, g in saved['gains'].items()}
+    torch.save({'state': hub.state_dict(), 'configs': configs, 'align': saved.get('align', False), 'shape': hub.shape,
+                'gains': gains, 'sink': saved.get('sink', 0), 'closed_form': record}, args.out)
+    print('CLOSED FORM DONE', flush=True)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -67,6 +152,9 @@ def main():
     parser.add_argument('--limit', type=int, default=1024, help='Tokens per passage')
     parser.add_argument('--ridge', type=float, default=1e-3, help='Ridge strength, relative to the mean feature power')
     parser.add_argument('--rows', type=int, default=32, help='Reserved RACE train rows for the gain grid')
+    parser.add_argument('--direct', action='store_true',
+                        help='Fit pre-RoPE K/V directly (rank-limited) with per-head rescaling, not residual inputs')
+    parser.add_argument('--rank', type=int, default=1024, help='Direct mode: rank of the K/V map')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     started = time.time()
@@ -74,7 +162,11 @@ def main():
     pair = Pair([args.anchor, args.new])
     device = next(iter(pair.models.values())).device
     configs = dict(saved['configs'], **{args.new: pair.configs()[args.new]})
-    hub = Hub(configs, align=saved.get('align', False), **dict(saved.get('shape', {}), layered=[args.new])).to(device)
+    config = pair.models[args.new].config
+    head_dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
+    form = {'direct': {args.new: {'rank': args.rank, 'heads': config.num_key_value_heads, 'dim': head_dim}}} \
+        if args.direct else {'layered': [args.new]}
+    hub = Hub(configs, align=saved.get('align', False), **dict(saved.get('shape', {}), **form)).to(device)
     missing, unexpected = hub.load_state_dict(saved['state'], strict=False)
     assert not unexpected and all(hub.owned(n, args.new) for n in missing), (missing, unexpected)
     hub.eval()
@@ -107,6 +199,10 @@ def main():
     # The anchor's depth mix, resampled to the new model's layers; FiLM stays at identity (zero).
     ratio = (anchor.num_hidden_layers - 1) / max(1, new.num_hidden_layers - 1)
     hub.mix[args.new].copy_(hub.mix[args.anchor][[round(l * ratio) for l in range(new.num_hidden_layers)]])
+
+    if args.direct:
+        fit_direct(args, pair, hub, texts, aligned, anchor_picks, saved, configs, started)
+        return
 
     # Pass 2: per-layer output maps from the frozen decoder's features, anchor as source.
     outputs = [Ridge(width, new.hidden_size, device) for _ in range(new.num_hidden_layers)]

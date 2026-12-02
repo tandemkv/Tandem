@@ -24,7 +24,7 @@ import torch
 from transformers import DynamicCache
 
 from hub import Hub, Pair, alignment, latest_source, tokenize
-from hub_kv import kv_from_hidden
+from hub_kv import kv_from_hidden, project, rotate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
 from mcq import items, squad_scores  # noqa: E402
@@ -83,11 +83,22 @@ def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None, 
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
     last = latest_source(s_off, t_off)
     features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
-    x = hub(source, target, picks, embeddings, last, zero_memory, features)
+    x = None if target in hub.direct_u else hub(source, target, picks, embeddings, last, zero_memory, features)
     n = native_count(t_off, sink, lead)
     native = pair.states(target, t_ids[:n]) if n else None
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
+    if target in hub.direct_u:  # K/V straight from the hub; native tokens keep their own.
+        slots = hub(source, target, picks, embeddings, last, zero_memory, features, slots_only=True)
+        kv = hub.direct_kv(target, hub.features(target, slots, embeddings))
+        for layer in range(model.config.num_hidden_layers):
+            k, v = kv[layer, 0], kv[layer, 1]
+            if native is not None:
+                h = native[layer][0]
+                k = torch.cat((project(model, layer, h, 'k').float(), k[n:]))
+                v = torch.cat((project(model, layer, h, 'v').float(), v[n:]))
+            cache.update(rotate(model, layer, k.to(model.dtype), positions), v.to(model.dtype).transpose(0, 1)[None], layer)
+        return cache
     for layer in range(model.config.num_hidden_layers):
         h = x[layer]
         if native is not None:
