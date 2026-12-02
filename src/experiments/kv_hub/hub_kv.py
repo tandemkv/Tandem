@@ -22,6 +22,7 @@ MODELS = {  # name: (repo, revision)
     'qwen3': ('Qwen/Qwen3-4B', '1cfa9a7208912126459214e8b04321603b3df60c'),
     'mistral': ('mistralai/Mistral-7B-Instruct-v0.3', 'c170c708c41dac9275d15a8fff4eca08d52bab71'),
     'llama': ('meta-llama/Llama-3.1-8B-Instruct', '0e9e39f249a16976918f6564b8830bc894c89659'),  # Gated.
+    'olmo': ('allenai/OLMo-2-1124-7B-Instruct', '470b1fba1ae01581f270116362ee4aa1b97f4c84'),
 }
 
 
@@ -38,20 +39,35 @@ def rotate_half(x):
     return torch.cat((-b, a), dim=-1)
 
 
+def project(model, layer, x, role='k'):
+    """Pre-RoPE keys, values or queries [token, heads, dim] from residual inputs x, as the layer computes them.
+
+    Qwen3, Mistral and Llama normalize the layer input first; OLMo-2 normalizes after attention instead. Qwen3
+    normalizes each key and query head; OLMo-2 normalizes the whole key and query projection before splitting heads.
+    """
+    block = model.model.layers[layer]
+    attention, config = block.self_attn, model.config
+    dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
+    h = x.to(model.dtype)
+    if hasattr(block, 'input_layernorm'):
+        h = block.input_layernorm(h)
+    out = getattr(attention, f'{role}_proj')(h)
+    norm = getattr(attention, f'{role}_norm', None)
+    if norm is not None and norm.weight.shape[0] == out.shape[-1]:
+        out = norm(out)
+    out = out.view(len(x), -1, dim)
+    if norm is not None and norm.weight.shape[0] == dim:
+        out = norm(out)
+    return out
+
+
 @torch.no_grad()
 def kv_from_hidden(model, layer, x, positions, gain=None):
     """Rotated keys and values [1, kv heads, token, dim] for residual inputs x [token, hidden] at positions.
 
     gain, if given, is a log-scale [2, kv heads] applied to keys and values before RoPE (the stage-2 hub gains).
     """
-    block = model.model.layers[layer]
-    attention, config = block.self_attn, model.config
-    dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
-    h = block.input_layernorm(x.to(model.dtype))
-    k = attention.k_proj(h).view(len(x), -1, dim)
-    v = attention.v_proj(h).view(len(x), -1, dim)
-    if hasattr(attention, 'k_norm'):  # Qwen3 normalizes each key head before RoPE.
-        k = attention.k_norm(k)
+    k, v = project(model, layer, x, 'k'), project(model, layer, x, 'v')
     if gain is not None:
         k, v = k * gain[0].exp()[:, None].to(k.dtype), v * gain[1].exp()[:, None].to(v.dtype)
     cos, sin = model.model.rotary_emb(k, positions[None])  # In the model dtype, exactly as the model applies it.

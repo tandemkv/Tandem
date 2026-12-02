@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import DynamicCache
 
-from hub_kv import MODELS, kv_from_hidden, load, rotate_half
+from hub_kv import MODELS, kv_from_hidden, load, project, rotate_half
 
 WIDTH, SAMPLED, SLOTS, LATENT, WINDOW = 512, 8, 2, 8, 8
 
@@ -241,14 +241,7 @@ class Pair:
 
 def pre_rope(model, layer, x):
     """Pre-RoPE keys and values [token, kv heads, dim] from residual inputs x [token, hidden]; grads flow to x."""
-    block = model.model.layers[layer]
-    attention, config = block.self_attn, model.config
-    dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
-    h = block.input_layernorm(x.to(model.dtype))
-    k = attention.k_proj(h).view(len(x), -1, dim)
-    if hasattr(attention, 'k_norm'):
-        k = attention.k_norm(k)
-    return k.float(), attention.v_proj(h).view(len(x), -1, dim).float()
+    return project(model, layer, x, 'k').float(), project(model, layer, x, 'v').float()
 
 
 def rope(model, x, positions):
@@ -259,10 +252,7 @@ def rope(model, x, positions):
 
 def queries(model, layer, x):
     """Pre-RoPE native queries [token, heads, dim] from residual inputs x (Qwen3 normalizes each query head)."""
-    attention, config = model.model.layers[layer].self_attn, model.config
-    dim = getattr(config, 'head_dim', None) or config.hidden_size // config.num_attention_heads
-    q = attention.q_proj(model.model.layers[layer].input_layernorm(x.to(model.dtype))).view(len(x), -1, dim)
-    return (attention.q_norm(q) if hasattr(attention, 'q_norm') else q).float()
+    return project(model, layer, x, 'q').float()
 
 
 def attention_error(q, k, v, nk, nv, picked):

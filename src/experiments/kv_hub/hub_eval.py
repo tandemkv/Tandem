@@ -122,6 +122,7 @@ def main():
     parser.add_argument('--offset', type=int, default=0,
                         help='Skip the first rows of each sample (stage 2 picks checkpoints on the first 100)')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--rows-out', type=Path, help='JSONL of generated answers (native, hub, bare, zeroed)')
     args = parser.parse_args()
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
     pair = Pair(list(saved['configs']))
@@ -137,7 +138,7 @@ def main():
     directions = [(a, b) for a in names for b in names if a != b or not args.cross]
     if args.pairs:
         directions = [tuple(p.split(':')) for p in args.pairs]
-    results = {}
+    results, rows = {}, []
     for task in args.tasks:
         cases = items(task, args.offset + args.count)[args.offset:]
         for source, target in directions:
@@ -161,6 +162,7 @@ def main():
                                                                  ('zero', zeroed))}
                     first = [text['ref'].strip().split('\n')[0]]
                     scores.append(squad_scores(text['hub'], first)[1])
+                    rows.append({'task': task, 'source': source, 'target': target, 'gold': gold, **text})
                     floor.append(squad_scores(text['bare'], first)[1])
                     blind.append(squad_scores(text['zero'], first)[1])
                     sentence.append(squad_scores(first_sentence(text['hub']), [first_sentence(text['ref'])])[1])
@@ -184,6 +186,8 @@ def main():
                 results[key]['choice_kl'] = sum(kls) / len(kls)
             print(key, json.dumps(results[key]), flush=True)
     args.out.write_text(json.dumps(results, indent=2))
+    if args.rows_out:  # Generated answers, for reading disagreements.
+        args.rows_out.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
 if __name__ == '__main__':
