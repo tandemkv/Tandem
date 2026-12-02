@@ -143,7 +143,7 @@ def main():
         cases = items(task, args.offset + args.count)[args.offset:]
         for source, target in directions:
             key, scores, floor, blind, kls = f'{task} {source}->{target}', [], [], [], []
-            sentence, gold_line, gold_sentence = [], [], []
+            sentence, gold_line, gold_sentence, native_right, hub_right = [], [], [], [], []
             tokenizer, model = pair.tokenizers[target], pair.models[target]
             for case, labels, gold in cases:
                 cut = case.prompt.rfind('\n\nQuestion: ')
@@ -168,11 +168,15 @@ def main():
                     sentence.append(squad_scores(first_sentence(text['hub']), [first_sentence(text['ref'])])[1])
                     gold_line.append(squad_scores(text['ref'], gold)[1])
                     gold_sentence.append(squad_scores(first_sentence(text['ref']), gold)[1])
+                    native_right.append(gold_sentence[-1])
+                    hub_right.append(squad_scores(first_sentence(text['hub']), gold)[1])
                 else:
                     ids = letter_ids(tokenizer, len(labels))
                     pick = lambda logp: int(logp[ids].argmax())  # noqa: E731
                     scores.append(float(pick(translated) == pick(reference)))
                     floor.append(float(pick(bare) == pick(reference)))
+                    native_right.append(float(pick(reference) == gold))
+                    hub_right.append(float(pick(translated) == gold))
                     blind.append(float(pick(zeroed) == pick(reference)))
                     p, q = reference[ids].log_softmax(-1), translated[ids].log_softmax(-1)
                     kls.append((p.exp() * (p - q)).sum().item())
@@ -184,6 +188,10 @@ def main():
                                  'native_gold_f1_sentence': sum(gold_sentence) / len(gold_sentence)}
             if kls:
                 results[key]['choice_kl'] = sum(kls) / len(kls)
+            # Gold accuracy (MCQ) or first-sentence gold F1 (SQuAD), and retention = translated / native.
+            native_gold, hub_gold = sum(native_right) / len(native_right), sum(hub_right) / len(hub_right)
+            results[key] |= {'native_gold': native_gold, 'hub_gold': hub_gold,
+                             'retention': hub_gold / native_gold if native_gold else None}
             print(key, json.dumps(results[key]), flush=True)
     args.out.write_text(json.dumps(results, indent=2))
     if args.rows_out:  # Generated answers, for reading disagreements.
