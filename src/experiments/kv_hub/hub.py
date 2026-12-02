@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import DynamicCache
 
-from hub_kv import MODELS, kv_from_hidden, load, project, rotate_half
+from hub_kv import MODELS, kv_from_hidden, load, project, rotate
 
 WIDTH, SAMPLED, SLOTS, LATENT, WINDOW = 512, 8, 2, 8, 8
 
@@ -244,10 +244,9 @@ def pre_rope(model, layer, x):
     return project(model, layer, x, 'k').float(), project(model, layer, x, 'v').float()
 
 
-def rope(model, x, positions):
+def rope(model, layer, x, positions):
     """x [token, heads, dim] rotated as the model does, in x's dtype."""
-    cos, sin = model.model.rotary_emb(x, positions[None])
-    return x * cos[0, :, None] + rotate_half(x) * sin[0, :, None]
+    return rotate(model, layer, x, positions)[0].transpose(0, 1).to(x.dtype)
 
 
 def queries(model, layer, x):
@@ -302,9 +301,9 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropo
             mask = keep[:, None, None]
             pk, pv = torch.where(mask, pk, k), torch.where(mask, pv, v)
             with torch.no_grad():
-                q = rope(model, queries(model, layer, target_states[layer][0]), positions)
-                nk = rope(model, k, positions)
-            probed = probed + attention_error(q, rope(model, pk, positions), pv, nk, v, picked)
+                q = rope(model, layer, queries(model, layer, target_states[layer][0]), positions)
+                nk = rope(model, layer, k, positions)
+            probed = probed + attention_error(q, rope(model, layer, pk, positions), pv, nk, v, picked)
     layers = model.config.num_hidden_layers
     if not attention:
         return total / (2 * layers)

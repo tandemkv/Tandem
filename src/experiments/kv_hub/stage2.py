@@ -31,7 +31,7 @@ from transformers import DynamicCache
 
 from hub import Hub, Pair, alignment, latest_source, pre_rope, tokenize
 from hub_eval import SENTENCE_END, first_sentence, hub_cache, letter_ids, native_cache, native_count, run_suffix
-from hub_kv import rotate_half
+from hub_kv import rotate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
 from data import bridge_train_cases, wiki_cases  # noqa: E402
@@ -91,10 +91,7 @@ def trainable_cache(pair, hub, gains, source, target, prefix, sink=0, lead=0.0):
             with torch.no_grad():
                 nk, nv = pre_rope(model, layer, native[layer][0])
             k, v = torch.cat((nk, k[n:])), torch.cat((nv, v[n:]))
-        k, v = k.to(model.dtype), v.to(model.dtype)
-        cos, sin = model.model.rotary_emb(k, positions[None])
-        k = (k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]).to(model.dtype)  # OLMo-2 rotates in float32.
-        cache.update(k.transpose(0, 1)[None], v.transpose(0, 1)[None], layer)
+        cache.update(rotate(model, layer, k.to(model.dtype), positions), v.to(model.dtype).transpose(0, 1)[None], layer)
     return cache, len(t_ids)
 
 

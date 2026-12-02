@@ -14,6 +14,7 @@ and compares it with the cache the model writes, plus the next-token logits afte
   hub_kv.py check   -> per-model max relative error of rebuilt K/V and top-1 agreement after the suffix
 """
 import argparse
+import sys
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
@@ -23,6 +24,7 @@ MODELS = {  # name: (repo, revision)
     'mistral': ('mistralai/Mistral-7B-Instruct-v0.3', 'c170c708c41dac9275d15a8fff4eca08d52bab71'),
     'llama': ('meta-llama/Llama-3.1-8B-Instruct', '0e9e39f249a16976918f6564b8830bc894c89659'),  # Gated.
     'olmo': ('allenai/OLMo-2-1124-7B-Instruct', '470b1fba1ae01581f270116362ee4aa1b97f4c84'),
+    'glm': ('zai-org/glm-4-9b-chat-hf', '8599336fc6c125203efb2360bfaf4c80eef1d1bf'),
 }
 
 
@@ -61,6 +63,19 @@ def project(model, layer, x, role='k'):
     return out
 
 
+def rotate(model, layer, k, positions):
+    """Keys [token, heads, dim] rotated exactly as the layer does, returned as [1, heads, token, dim].
+
+    Each architecture's own RoPE is used: GLM rotates interleaved pairs of half of each head, OLMo-2 rotates in
+    float32, and the others rotate whole heads in the model dtype.
+    """
+    attention = model.model.layers[layer].self_attn
+    cos, sin = model.model.rotary_emb(k, positions[None])
+    k = k.transpose(0, 1)[None]
+    _, k = sys.modules[type(attention).__module__].apply_rotary_pos_emb(k, k, cos, sin)
+    return k.to(model.dtype)
+
+
 @torch.no_grad()
 def kv_from_hidden(model, layer, x, positions, gain=None):
     """Rotated keys and values [1, kv heads, token, dim] for residual inputs x [token, hidden] at positions.
@@ -70,11 +85,7 @@ def kv_from_hidden(model, layer, x, positions, gain=None):
     k, v = project(model, layer, x, 'k'), project(model, layer, x, 'v')
     if gain is not None:
         k, v = k * gain[0].exp()[:, None].to(k.dtype), v * gain[1].exp()[:, None].to(v.dtype)
-    # As the model applies RoPE: Qwen3, Mistral and Llama rotate in the model dtype; OLMo-2's rotary embedding
-    # returns float32, rotates in float32 and casts back.
-    cos, sin = model.model.rotary_emb(k, positions[None])
-    k = (k * cos[0, :, None] + rotate_half(k) * sin[0, :, None]).to(model.dtype)
-    return k.transpose(0, 1)[None], v.to(model.dtype).transpose(0, 1)[None]
+    return rotate(model, layer, k, positions), v.to(model.dtype).transpose(0, 1)[None]
 
 
 @torch.no_grad()
