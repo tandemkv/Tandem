@@ -18,6 +18,7 @@ the two targets to equal norm. Both language models stay frozen.
   stage2.py --hub DIR/hub.pt --minutes 90 --out DIR2   -> DIR2/hub.pt (with gains), DIR2/log.jsonl
 """
 import argparse
+import functools
 import json
 import math
 import random
@@ -39,6 +40,7 @@ from train_keys import train_cases  # noqa: E402
 
 OWN = ('inputs.', 'seed.', 'mix.', 'film.', 'outputs.')  # Per-model hub parameters; the rest is shared.
 PREFIX, CONTINUATION, ANSWER = 1536, 64, 24
+TRAINED_ROWS = 30000  # prompts() trains on the first rows of each train split; the picker reads past them.
 
 
 def prompts(seed=20261201, words=1500):
@@ -182,23 +184,39 @@ def calibrate(pair, hub, gains, stream, count):
               flush=True)
 
 
+def passage(case):
+    return case.prompt[:case.prompt.rfind('\n\nQuestion: ')]
+
+
+@functools.lru_cache
+def reserved(task, count):
+    """Picker cases from train rows that no training prompt uses and whose passages no trained row shares,
+    so checkpoint choice never touches the evaluation samples or the training passages."""
+    rows = items(f'{task}-train', TRAINED_ROWS + 20 * count)
+    seen = {passage(case) for case, _, _ in rows[:TRAINED_ROWS]}
+    out = [row for row in rows[TRAINED_ROWS:] if passage(row[0]) not in seen][:count]
+    assert len(out) == count, (task, len(out))
+    return out
+
+
 @torch.no_grad()
-def picker(pair, hub, gains, count, sink=0):
-    """Cross-family agreement with the native target: RACE choice (and 4-choice KL), SQuAD-short first-line F1."""
+def picker(pair, hub, gains, count, sink=0, directions=None):
+    """Cross-family agreement with the native target on reserved train rows: RACE choice (and 4-choice KL),
+    SQuAD-short first-sentence F1."""
     names, out = list(pair.models), {}
-    for source, target in ((names[0], names[1]), (names[1], names[0])):
+    for source, target in directions or ((names[0], names[1]), (names[1], names[0])):
         model, tokenizer = pair.models[target], pair.tokenizers[target]
         for task in ('race', 'squad-short'):
             scores, kls = [], []
-            for case, labels, _ in items(task, count):
+            for case, labels, _ in reserved(task, count):
                 cut = case.prompt.rfind('\n\nQuestion: ')
                 prefix, suffix = case.prompt[:cut], tokenizer(case.prompt[cut:], add_special_tokens=False).input_ids
                 generate = labels is None
                 ref = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
                 got = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains, sink=sink), suffix, generate)
                 if generate:
-                    first = [tokenizer.decode(ref).strip().split('\n')[0]]
-                    scores.append(squad_scores(tokenizer.decode(got), first)[1])
+                    first = [first_sentence(tokenizer.decode(ref))]
+                    scores.append(squad_scores(first_sentence(tokenizer.decode(got)), first)[1])
                 else:
                     ids = letter_ids(tokenizer, len(labels))
                     p, q = ref[ids].log_softmax(-1), got[ids].log_softmax(-1)
@@ -209,7 +227,8 @@ def picker(pair, hub, gains, count, sink=0):
                 out[f'race_kl {source}->{target}'] = sum(kls) / len(kls)
     agreement = [v for k, v in out.items() if not k.startswith('race_kl')]
     out['mean'] = sum(agreement) / len(agreement)
-    out['race_kl'] = sum(v for k, v in out.items() if k.startswith('race_kl ')) / 2
+    kls = [v for k, v in out.items() if k.startswith('race_kl ')]
+    out['race_kl'] = sum(kls) / len(kls)
     return out
 
 
@@ -232,24 +251,30 @@ def main():
     parser.add_argument('--sentence', action='store_true', help='Fit teacher answers only to their first sentence')
     parser.add_argument('--leads', type=float, nargs='+', default=[0.0],
                         help='Native-lead shares, one drawn per prompt (e.g. 0 0 .15 .25)')
+    parser.add_argument('--new', help='Train only this model\'s own hub layers and gains (stage 2 after onboarding)')
     parser.add_argument('--seed', type=int, default=20261201, help='Prompt stream order (change it when resuming)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    pair = Pair()
-    device = next(iter(pair.models.values())).device
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
+    pair = Pair(list(saved['configs']))
+    device = next(iter(pair.models.values())).device
     hub = Hub.load(saved, device)
     sink = saved.get('sink', 0)
+    names = list(pair.models)
+    if args.new:
+        for n, p in hub.named_parameters():
+            p.requires_grad_(hub.owned(n, args.new))
     gains = {m: torch.zeros(c.config.num_hidden_layers, 2, c.config.num_key_value_heads, device=device,
-                            requires_grad=True) for m, c in pair.models.items()}
+                            requires_grad=not args.new or m == args.new) for m, c in pair.models.items()}
     with torch.no_grad():  # Continue from a stage-2 checkpoint's gains (the optimizer state starts fresh).
         for m, g in saved.get('gains', {}).items():
             gains[m].copy_(g)
-    shared = [p for n, p in hub.named_parameters() if not n.startswith(OWN)]
-    own = [p for n, p in hub.named_parameters() if n.startswith(OWN)]
+    shared = [p for n, p in hub.named_parameters() if p.requires_grad and (args.new or not n.startswith(OWN))]
+    own = [p for n, p in hub.named_parameters() if p.requires_grad and not args.new and n.startswith(OWN)]
     optimizer = torch.optim.AdamW([{'params': shared + own, 'lr': args.lr, 'weight_decay': 0.01},
-                                   {'params': list(gains.values()), 'lr': args.gain_lr, 'weight_decay': 0.0}])
+                                   {'params': [g for g in gains.values() if g.requires_grad], 'lr': args.gain_lr,
+                                    'weight_decay': 0.0}])
     clock = {'start': None}
 
     def progress(n):  # By steps or by wall time, whichever is further along: the run stops at either cap.
@@ -257,9 +282,14 @@ def main():
         return min(1.0, max(n / args.steps, elapsed))
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: min(1.0, (n + 1) / args.warmup) * (
         0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress(n)))))
-    names = list(pair.models)
-    plan = {names[1]: [(names[0], names[1])] * 3 + [(names[1], names[1])],
-            names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
+    if args.new:  # Into the new model from each trained one and itself; out of it into each trained one.
+        old = [m for m in names if m != args.new]
+        plan = {args.new: [(m, args.new) for m in old] + [(args.new, args.new)], **{m: [(args.new, m)] for m in old}}
+        directions = [d for m in old for d in ((m, args.new), (args.new, m))]
+    else:
+        plan = {names[1]: [(names[0], names[1])] * 3 + [(names[1], names[1])],
+                names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
+        directions = None
     draw = random.Random(args.seed + 1)
     stream, log = prompts(args.seed, args.words), (args.out / 'log.jsonl').open('a')
 
@@ -273,11 +303,11 @@ def main():
                     'picker': record.get('picker')}, args.out / f'hub-{step}.pt')
 
     hub.eval()
-    base = picker(pair, hub, gains, args.count, sink)  # Uncalibrated: the early stop compares against this.
+    base = picker(pair, hub, gains, args.count, sink, directions)  # Uncalibrated: the early stop compares against this.
     record = {'step': 0, 'picker': base}
     if args.calibrate:
         calibrate(pair, hub, gains, stream, args.calibrate)
-        record['calibrated'] = picker(pair, hub, gains, args.count, sink)
+        record['calibrated'] = picker(pair, hub, gains, args.count, sink, directions)
     save(0, record)
     started, step, running, next_pick = time.time(), 0, [], 1
     clock['start'] = started
@@ -305,7 +335,8 @@ def main():
         for i, p in enumerate(shared):
             p.grad = sum(norms[t][i] * nu / (sizes[t] + 1e-6) for t in norms) / len(norms)
         torch.nn.utils.clip_grad_norm_(shared, 1.0)
-        torch.nn.utils.clip_grad_norm_(own, 1.0)
+        if own:
+            torch.nn.utils.clip_grad_norm_(own, 1.0)
         optimizer.step()
         schedule.step()
         optimizer.zero_grad(set_to_none=True)
@@ -319,7 +350,7 @@ def main():
         if time.time() - started >= next_pick * args.minutes * 60 / args.picks:
             next_pick += 1
             hub.eval()
-            record = {'step': step, 'picker': picker(pair, hub, gains, args.count, sink),
+            record = {'step': step, 'picker': picker(pair, hub, gains, args.count, sink, directions),
                       'minutes': (time.time() - started) / 60}
             save(step, record)
             gain = record['picker']['mean'] - base['mean']
@@ -330,7 +361,7 @@ def main():
                 print(f"EARLY STOP: picker {record['picker']['mean']:.3f} below {args.collapse}", flush=True)
                 break
     hub.eval()
-    save(step, {'step': step, 'picker': picker(pair, hub, gains, args.count, sink), 'minutes': (time.time() - started) / 60})
+    save(step, {'step': step, 'picker': picker(pair, hub, gains, args.count, sink, directions), 'minutes': (time.time() - started) / 60})
     print('STAGE2 DONE', flush=True)
 
 

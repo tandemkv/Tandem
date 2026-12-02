@@ -21,6 +21,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 MODELS = {  # name: (repo, revision)
     'qwen3': ('Qwen/Qwen3-4B', '1cfa9a7208912126459214e8b04321603b3df60c'),
     'mistral': ('mistralai/Mistral-7B-Instruct-v0.3', 'c170c708c41dac9275d15a8fff4eca08d52bab71'),
+    'llama': ('meta-llama/Llama-3.1-8B-Instruct', '0e9e39f249a16976918f6564b8830bc894c89659'),  # Gated.
 }
 
 

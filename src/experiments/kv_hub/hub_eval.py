@@ -117,19 +117,22 @@ def main():
     parser.add_argument('--tasks', nargs='+', default=list(TASKS))
     parser.add_argument('--sink', type=int, default=None, help='Leading tokens kept native (default: as trained)')
     parser.add_argument('--lead', type=float, default=0.0, help='Share of the passage kept native')
-    parser.add_argument('--cross', action='store_true', help='Only the two cross-family directions')
+    parser.add_argument('--cross', action='store_true', help='Only cross-family directions')
+    parser.add_argument('--pairs', nargs='+', help='Only these source:target directions')
     parser.add_argument('--offset', type=int, default=0,
                         help='Skip the first rows of each sample (stage 2 picks checkpoints on the first 100)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    pair = Pair()
-    device = next(iter(pair.models.values())).device
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
+    pair = Pair(list(saved['configs']))
+    device = next(iter(pair.models.values())).device
     hub = Hub.load(saved, device).eval()
     sink = saved.get('sink', 0) if args.sink is None else args.sink
     gains = {m: g.to(device) for m, g in saved['gains'].items()} if 'gains' in saved else None
     names = list(pair.models)
     directions = [(a, b) for a in names for b in names if a != b or not args.cross]
+    if args.pairs:
+        directions = [tuple(p.split(':')) for p in args.pairs]
     results = {}
     for task in args.tasks:
         cases = items(task, args.offset + args.count)[args.offset:]

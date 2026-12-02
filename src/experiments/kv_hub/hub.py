@@ -117,6 +117,18 @@ class Hub(nn.Module):
         """The source residual depths this hub reads, for a model with count layers."""
         return sampled_layers(count, self.shape['sampled'])
 
+    def owned(self, name, model):
+        """Whether parameter `name` belongs to `model` alone (its input, seed, mix, FiLM and output layers)."""
+        return any(name.startswith(f'{part}.{model}.') or name == f'{part}.{model}'
+                   for part in ('inputs', 'seed', 'mix', 'film', 'outputs'))
+
+    def onboard(self, state, new):
+        """Load a trained hub without `new`, then train only `new`'s own layers: the rest stays bit-identical."""
+        missing, unexpected = self.load_state_dict(state, strict=False)
+        assert not unexpected and all(self.owned(n, new) for n in missing), (missing, unexpected)
+        for n, p in self.named_parameters():
+            p.requires_grad_(self.owned(n, new))
+
     @classmethod
     def load(cls, saved, device):
         hub = cls(saved['configs'], align=saved.get('align', False), **saved.get('shape', {})).to(device)
@@ -205,12 +217,15 @@ def passages(count, seed=20261201, words=1500):
     return texts
 
 
-class Pair:
-    """Both frozen models and tokenizers on one GPU."""
+PAIR = ('qwen3', 'mistral')  # The original pair; a third model joins with --models and --new.
 
-    def __init__(self):
+
+class Pair:
+    """The frozen models and tokenizers on one GPU."""
+
+    def __init__(self, names=PAIR):
         self.tokenizers, self.models = {}, {}
-        for name in MODELS:
+        for name in names:
             self.tokenizers[name], self.models[name] = load(name)
             self.models[name].requires_grad_(False)
 
@@ -307,20 +322,31 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropo
 
 
 def train(args):
-    pair = Pair()
+    pair = Pair(args.models)
     device = next(iter(pair.models.values())).device
     hub = Hub(pair.configs(), align=args.align, **shape(args)).to(device)
-    if args.resume:  # Continue stage 1 from a saved hub with a fresh schedule.
-        hub.load_state_dict(torch.load(args.resume, map_location=device, weights_only=False)['state'])
-    print(f'hub parameters {sum(p.numel() for p in hub.parameters()) / 1e6:.1f}M', flush=True)
-    optimizer = torch.optim.AdamW(hub.parameters(), lr=args.lr, weight_decay=0.01)
+    resumed = torch.load(args.resume, map_location=device, weights_only=False) if args.resume else {}
+    if args.new:  # Add a model to a trained hub: only its own layers learn.
+        hub.onboard(resumed['state'], args.new)
+    elif args.resume:  # Continue stage 1 from a saved hub with a fresh schedule.
+        hub.load_state_dict(resumed['state'])
+    trainable = [p for p in hub.parameters() if p.requires_grad]
+    print(f'hub parameters {sum(p.numel() for p in hub.parameters()) / 1e6:.1f}M, '
+          f'trainable {sum(p.numel() for p in trainable) / 1e6:.1f}M', flush=True)
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     total = args.steps
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: min(1.0, (n + 1) / args.warmup) * (
         args.floor + (1 - args.floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, n / total)))))
     texts = passages(args.texts, words=args.words)
     held, texts = texts[:args.held], texts[args.held:]
-    names = list(MODELS)
-    directions = [(names[0], names[1], 0.375), (names[1], names[0], 0.375), (names[0], names[0], 0.125), (names[1], names[1], 0.125)]
+    names = list(pair.models)
+    if args.new:  # Both ways between the new model and each trained one, plus its own reconstruction.
+        old = [m for m in names if m != args.new]
+        share = 0.9 / (2 * len(old))
+        directions = [d for m in old for d in ((m, args.new, share), (args.new, m, share))] + [(args.new, args.new, 0.1)]
+    else:
+        directions = [(names[0], names[1], 0.375), (names[1], names[0], 0.375), (names[0], names[0], 0.125),
+                      (names[1], names[1], 0.125)]
     choose, log, started = random.Random(20261201), (args.out / 'log.jsonl').open('a'), time.time()
 
     def evaluate(zero_memory=False):
@@ -349,7 +375,7 @@ def train(args):
         loss = stage1_loss(pair, hub, s, t, texts[step % len(texts)], args.limit, dropout=args.dropout, sink=args.sink,
                            attention=args.attention)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(hub.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
         schedule.step()
         optimizer.zero_grad(set_to_none=True)
@@ -363,18 +389,20 @@ def train(args):
             log.write(json.dumps(record) + '\n')
             log.flush()
             torch.save({'state': hub.state_dict(), 'configs': pair.configs(), 'models': MODELS, 'step': step,
-                        'align': args.align, 'dropout': args.dropout, 'shape': hub.shape, 'sink': args.sink},
+                        'align': args.align, 'dropout': args.dropout, 'shape': hub.shape, 'sink': args.sink,
+                        **({'gains': resumed['gains']} if 'gains' in resumed else {})},
                        args.out / 'hub.pt')
     print('TRAIN DONE', flush=True)
 
 
 @torch.no_grad()
 def speed(args):
-    pair = Pair()
+    pair = Pair(args.models)
     device = next(iter(pair.models.values())).device
     hub = Hub(pair.configs(), align=args.align, **shape(args)).to(device, torch.bfloat16).eval()
     text = ' '.join(passages(400))  # Long enough for any length.
-    names = list(MODELS)
+    names = list(pair.models)
+    directions = [tuple(p.split(':')) for p in args.pairs] if args.pairs else [(names[0], names[1]), (names[1], names[0])]
 
     def timed(fn, repeats=5):
         fn()
@@ -387,7 +415,7 @@ def speed(args):
             values.append((time.perf_counter() - start) * 1000)
         return sorted(values)[len(values) // 2]
 
-    for source, target in ((names[0], names[1]), (names[1], names[0])):
+    for source, target in directions:
         model = pair.models[target]
         s_ids, s_off = tokenize(pair.tokenizers[source], text, args.length)
         t_ids, t_off = tokenize(pair.tokenizers[target], text, args.length)
@@ -426,6 +454,9 @@ def shape(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('speed', 'train'))
+    parser.add_argument('--models', nargs='+', default=list(PAIR), choices=list(MODELS))
+    parser.add_argument('--new', help='With --resume: add this model, training only its own layers')
+    parser.add_argument('--pairs', nargs='+', help='speed: source:target directions (default: the first two models)')
     parser.add_argument('--width', type=int, default=WIDTH)
     parser.add_argument('--sampled', type=int, default=SAMPLED, help='Source depths read')
     parser.add_argument('--slots', type=int, default=SLOTS, help='Memory slots per source token')
