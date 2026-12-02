@@ -23,6 +23,7 @@ def main():
     args = parser.parse_args()
     base = torch.load(args.base, map_location='cpu', weights_only=False)
     merged = {**base, 'state': dict(base['state']), 'configs': dict(base['configs']), 'gains': dict(base['gains'])}
+    merged['shape'] = dict(base.get('shape', {}), layered=list(base.get('shape', {}).get('layered', [])))
     for path in args.add:
         saved = torch.load(path, map_location='cpu', weights_only=False)
         new = [m for m in saved['configs'] if m not in base['configs']]
@@ -38,6 +39,7 @@ def main():
                 assert torch.equal(gain, base['gains'][m]), (path, m)
         merged['configs'][new[0]] = saved['configs'][new[0]]
         merged['gains'][new[0]] = saved['gains'][new[0]]
+        merged['shape']['layered'] += [m for m in saved.get('shape', {}).get('layered', []) if m == new[0]]
         print(f'{path}: added {new[0]}', flush=True)
     torch.save(merged, args.out)
     print(f'merged models {list(merged["configs"])} -> {args.out}', flush=True)

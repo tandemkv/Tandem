@@ -43,13 +43,27 @@ PREFIX, CONTINUATION, ANSWER = 1536, 64, 24
 TRAINED_ROWS = 30000  # prompts() trains on the first rows of each train split; the picker reads past them.
 
 
-def prompts(seed=20261201, words=1500):
+def packed(prompt, contexts, choose):
+    """A SQuAD prompt whose passage hides among other SQuAD-train passages, 2500-4000 words in all."""
+    cut = prompt.rfind('\n\nQuestion: ')
+    gold = prompt[:cut].removeprefix('Passage:\n')
+    parts, target = [gold], choose.randint(2500, 4000)
+    while sum(len(p.split()) for p in parts) < target:
+        other = choose.choice(contexts)
+        if other != gold:
+            parts.append(other)
+    choose.shuffle(parts)
+    return 'Passage:\n' + '\n\n'.join(parts) + prompt[cut:]
+
+
+def prompts(seed=20261201, words=1500, pack=0.0):
     """An endless mix of (kind, prefix text, native text): QA .80 (Hotpot .35, SQuAD .25, RACE .20), WikiText .20."""
     fit, _ = train_cases()
     hotpot = [(c.prompt, c.split_at) for c in fit] + \
              [(c.prompt, c.split_at) for c in bridge_train_cases()[:-300]] + \
              [(c.prompt, c.split_at) for c in bridge_train_cases(flipped=True)[:-300]]
     squad = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('squad-train', 30000)]
+    contexts = sorted({p[:p.rfind('\n\nQuestion: ')].removeprefix('Passage:\n') for p, _ in squad})
     race = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('race-train', 30000)]
     wiki = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(8000, words=words)]
     choose = random.Random(seed)
@@ -60,6 +74,8 @@ def prompts(seed=20261201, words=1500):
         u = choose.random()
         kind = 'hotpot' if u < .35 else 'squad' if u < .60 else 'race' if u < .80 else 'wiki'
         item = next(streams[kind])
+        if kind == 'squad' and choose.random() < pack:  # Long-passage retrieval: the answer is in one of many.
+            item = (packed(item[0], contexts, choose), item[1])
         if kind == 'wiki':
             cut = int(len(item) * 0.75)
             yield kind, item[:cut], item[cut:]
@@ -246,6 +262,7 @@ def main():
     parser.add_argument('--prefix', type=int, default=PREFIX, help='Longest passage, in tokens')
     parser.add_argument('--words', type=int, default=1500, help='Longest WikiText opening, in words')
     parser.add_argument('--sentence', action='store_true', help='Fit teacher answers only to their first sentence')
+    parser.add_argument('--pack', type=float, default=0.0, help='Share of SQuAD prompts packed among other passages')
     parser.add_argument('--leads', type=float, nargs='+', default=[0.0],
                         help='Native-lead shares, one drawn per prompt (e.g. 0 0 .15 .25)')
     parser.add_argument('--new', help='Train only this model\'s own hub layers and gains (stage 2 after onboarding)')
@@ -288,7 +305,7 @@ def main():
                 names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
         directions = None
     draw = random.Random(args.seed + 1)
-    stream, log = prompts(args.seed, args.words), (args.out / 'log.jsonl').open('a')
+    stream, log = prompts(args.seed, args.words, args.pack), (args.out / 'log.jsonl').open('a')
 
     def save(step, record):
         log.write(json.dumps(record) + '\n')

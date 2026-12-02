@@ -90,9 +90,10 @@ def gather(states, index, mask):
 
 class Hub(nn.Module):
     def __init__(self, configs, encoder_blocks=2, decoder_blocks=4, align=False, width=WIDTH, sampled=SAMPLED,
-                 slots=SLOTS, latent=LATENT):
+                 slots=SLOTS, latent=LATENT, layered=()):
         super().__init__()
-        self.shape = {'width': width, 'sampled': sampled, 'slots': slots, 'latent': latent}  # Saved with the weights.
+        self.shape = {'width': width, 'sampled': sampled, 'slots': slots, 'latent': latent,  # Saved with the weights.
+                      'layered': list(layered)}
         self.slots = slots
         self.align = nn.Linear(2, 8) if align else None  # Character overlap and offset -> cross-attention bias.
         self.names = list(configs)
@@ -108,10 +109,15 @@ class Hub(nn.Module):
         self.norm = nn.RMSNorm(width)
         self.mix = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], latent)) for m, c in configs.items()})
         self.film = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], 2, width)) for m, c in configs.items()})
-        self.outputs = nn.ModuleDict({m: nn.Linear(width, c['hidden']) for m, c in configs.items()})
-        for m in configs:
+        # One output projection per model, or one per target layer for `layered` models (all start at zero).
+        self.outputs = nn.ModuleDict({m: nn.Linear(width, c['hidden']) for m, c in configs.items() if m not in layered})
+        for m in self.outputs:
             nn.init.zeros_(self.outputs[m].weight)
             nn.init.zeros_(self.outputs[m].bias)
+        self.layer_outputs = nn.ParameterDict({m: nn.Parameter(torch.zeros(configs[m]['layers'], width, configs[m]['hidden']))
+                                               for m in layered})
+        self.layer_biases = nn.ParameterDict({m: nn.Parameter(torch.zeros(configs[m]['layers'], 1, configs[m]['hidden']))
+                                              for m in layered})
 
     def picks(self, count):
         """The source residual depths this hub reads, for a model with count layers."""
@@ -120,7 +126,7 @@ class Hub(nn.Module):
     def owned(self, name, model):
         """Whether parameter `name` belongs to `model` alone (its input, seed, mix, FiLM and output layers)."""
         return any(name.startswith(f'{part}.{model}.') or name == f'{part}.{model}'
-                   for part in ('inputs', 'seed', 'mix', 'film', 'outputs'))
+                   for part in ('inputs', 'seed', 'mix', 'film', 'outputs', 'layer_outputs', 'layer_biases'))
 
     def onboard(self, state, new):
         """Load a trained hub without `new`, then train only `new`'s own layers: the rest stays bit-identical."""
@@ -172,6 +178,8 @@ class Hub(nn.Module):
         mixed = torch.einsum('lk,nkd->lnd', self.mix[target].softmax(-1), y)
         scale, shift = self.film[target].unbind(1)
         mixed = mixed * (1 + scale[:, None]) + shift[:, None]
+        if target in self.layer_outputs:
+            return e[None] + torch.bmm(mixed, self.layer_outputs[target]) + self.layer_biases[target]
         return e[None] + self.outputs[target](mixed)  # Residual around the token embedding.
 
 
@@ -437,7 +445,8 @@ def speed(args):
 
 
 def shape(args):
-    return {'width': args.width, 'sampled': args.sampled, 'slots': args.slots, 'latent': args.latent}
+    return {'width': args.width, 'sampled': args.sampled, 'slots': args.slots, 'latent': args.latent,
+            'layered': args.layered}
 
 
 def main():
@@ -446,6 +455,7 @@ def main():
     parser.add_argument('--models', nargs='+', default=list(PAIR), choices=list(MODELS))
     parser.add_argument('--new', help='With --resume: add this model, training only its own layers')
     parser.add_argument('--pairs', nargs='+', help='speed: source:target directions (default: the first two models)')
+    parser.add_argument('--layered', nargs='*', default=[], help='Models with one output projection per target layer')
     parser.add_argument('--width', type=int, default=WIDTH)
     parser.add_argument('--sampled', type=int, default=SAMPLED, help='Source depths read')
     parser.add_argument('--slots', type=int, default=SLOTS, help='Memory slots per source token')
