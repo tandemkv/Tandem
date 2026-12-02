@@ -118,6 +118,8 @@ def main():
     parser.add_argument('--sink', type=int, default=None, help='Leading tokens kept native (default: as trained)')
     parser.add_argument('--lead', type=float, default=0.0, help='Share of the passage kept native')
     parser.add_argument('--cross', action='store_true', help='Only the two cross-family directions')
+    parser.add_argument('--offset', type=int, default=0,
+                        help='Skip the first rows of each sample (stage 2 picks checkpoints on the first 100)')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     pair = Pair()
@@ -130,7 +132,7 @@ def main():
     directions = [(a, b) for a in names for b in names if a != b or not args.cross]
     results = {}
     for task in args.tasks:
-        cases = items(task, args.count)
+        cases = items(task, args.offset + args.count)[args.offset:]
         for source, target in directions:
             key, scores, floor, blind, kls = f'{task} {source}->{target}', [], [], [], []
             sentence, gold_line, gold_sentence = [], [], []
