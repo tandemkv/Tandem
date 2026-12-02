@@ -129,6 +129,10 @@ def main():
     hub = Hub.load(saved, device).eval()
     sink = saved.get('sink', 0) if args.sink is None else args.sink
     gains = {m: g.to(device) for m, g in saved['gains'].items()} if 'gains' in saved else None
+    for m, model in pair.models.items():  # A model joined after those gains were learned starts at gain 1.
+        if gains is not None and m not in gains:
+            config = model.config
+            gains[m] = torch.zeros(config.num_hidden_layers, 2, config.num_key_value_heads, device=device)
     names = list(pair.models)
     directions = [(a, b) for a in names for b in names if a != b or not args.cross]
     if args.pairs:
