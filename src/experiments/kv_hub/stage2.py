@@ -30,7 +30,7 @@ import torch
 from transformers import DynamicCache
 
 from hub import Hub, Pair, alignment, latest_source, pre_rope, tokenize
-from hub_eval import SENTENCE_END, first_sentence, hub_cache, letter_ids, native_cache, native_count, run_suffix
+from hub_eval import SENTENCE_END, first_sentence, hub_cache, label_ids, native_cache, native_count, run_suffix
 from hub_kv import rotate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
@@ -231,7 +231,7 @@ def picker(pair, hub, gains, count, sink=0, directions=None):
                     first = [first_sentence(tokenizer.decode(ref))]
                     scores.append(squad_scores(first_sentence(tokenizer.decode(got)), first)[1])
                 else:
-                    ids = letter_ids(tokenizer, len(labels))
+                    ids = label_ids(tokenizer, labels)
                     p, q = ref[ids].log_softmax(-1), got[ids].log_softmax(-1)
                     scores.append(float(p.argmax() == q.argmax()))
                     kls.append((p.exp() * (p - q)).sum().item())

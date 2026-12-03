@@ -8,7 +8,7 @@
 """Agreement with the native target model when the passage cache comes through the v2 hub (gate V2-1).
 
 For each direction source->target and task, the passage is translated through the hub (the target's BOS stays
-native) and the target reads the question and options natively. RACE and QuALITY: the chosen letter matches the
+native) and the target reads the question and options natively. RACE, QuALITY and BoolQ: the chosen label matches the
 target's own choice with a native passage cache. SQuAD short-span: first-line token F1 with the target's own
 greedy answer. Question-only (no passage) gives the floor.
 
@@ -40,10 +40,10 @@ def first_sentence(text):
     return SENTENCE_END.split(text.strip(), maxsplit=1)[0]
 
 
-def letter_ids(tokenizer, count):
-    """The token each model emits for ' A', ' B', ... right after 'Answer:'."""
+def label_ids(tokenizer, labels):
+    """The token each model emits for each label (' A', ' B', ... or ' yes', ' no') right after 'Answer:'."""
     base = tokenizer('Answer:', add_special_tokens=False).input_ids
-    return [tokenizer(f'Answer: {letter}', add_special_tokens=False).input_ids[len(base)] for letter in 'ABCD'[:count]]
+    return [tokenizer(f'Answer:{label}', add_special_tokens=False).input_ids[len(base)] for label in labels]
 
 
 @torch.no_grad()
@@ -183,7 +183,7 @@ def main():
                     native_right.append(gold_sentence[-1])
                     hub_right.append(squad_scores(first_sentence(text['hub']), gold)[1])
                 else:
-                    ids = letter_ids(tokenizer, len(labels))
+                    ids = label_ids(tokenizer, labels)
                     pick = lambda logp: int(logp[ids].argmax())  # noqa: E731
                     scores.append(float(pick(translated) == pick(reference)))
                     floor.append(float(pick(bare) == pick(reference)))

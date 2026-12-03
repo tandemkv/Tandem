@@ -30,7 +30,7 @@ import torch.nn.functional as F
 
 from hub import Hub, Pair, latest_source, passages, tokenize
 from hub_kv import project
-from hub_eval import hub_cache, letter_ids, native_cache, run_suffix
+from hub_eval import hub_cache, label_ids, native_cache, run_suffix
 from stage2 import reserved
 
 
@@ -229,7 +229,7 @@ def main():
     for case, labels, _ in rows:
         cut = case.prompt.rfind('\n\nQuestion: ')
         suffix = tokenizer(case.prompt[cut:], add_special_tokens=False).input_ids
-        ids = letter_ids(tokenizer, len(labels))
+        ids = label_ids(tokenizer, labels)
         references.append((case.prompt[:cut], suffix, ids,
                            run_suffix(model, native_cache(pair, args.new, case.prompt[:cut]), suffix, False)[ids].log_softmax(-1)))
     grid = {}
