@@ -59,25 +59,32 @@ The cache rebuild now projects through each model's own layer and calls each arc
 
 Translating out of each new model is strong: SQuAD .75 to .80, RACE .74 to .89. Translating into it is the weak direction.
 
-**Fixing the weak direction for GLM.** A second GLM adapter gives each target layer its own output projection (`--layered`) and trains Stage 2 with half the SQuAD rows packed into 1500 to 2700-word passages (`--pack 0.5`). Same frozen hub, same Stage-1 start, 1200 steps:
+**Fixing the weak direction.** A second adapter for each new model gives every target layer its own output projection (`--layered`) and trains Stage 2 with half the SQuAD rows packed into long passages (`--pack 0.5`). The frozen hub is the same, Stage 1 restarts from it, and Stage 2 runs 1200 to 1600 steps:
 
-| GLM adapter | 12-cell mean | SQuAD Q→G / M→G | RACE Q→G / M→G | QuALITY Q→G / M→G | Retention |
+| New model | Packed words | 12-cell mean | SQuAD Q→new / M→new | RACE Q→new / M→new | Retention |
 | --- | --- | --- | --- | --- | --- |
-| shared projection | .747 | .631 / .635 | .780 / .785 | .735 / .740 | |
-| per-layer + packed | .782 | .713 / .698 | .810 / .820 | .775 / .780 | .949 |
+| GLM-4-9B | 1500-2700 | .747 → .782 | .631 / .635 → .713 / .698 | .780 / .785 → .810 / .820 | .949 |
+| Llama-3.1-8B | 2500-4000 | .778 → .793 | .704 / .720 → .761 / .748 | .790 / .785 → .850 / .810 | .92 → .931 |
+| OLMo-2-7B | 1800-2600 | .754 → .757 | .670 / .674 → .717 / .705 | .760 / .800 → .725 / .740 | .901 → .899 |
 
-Every one of the 12 cells improved, out of GLM as well as into it. The 12-cell mean now passes Llama's .778. The last checkpoint was the best one, so longer training may gain more.
+- **GLM:** all 12 cells improved, out of GLM as well as into it.
+- **Llama:** with the second adapter, Llama matches Q↔M (.793).
+- **OLMo:** the SQuAD gain into OLMo came at a cost to RACE into OLMo, and its mean did not move. Two differences may explain why:
+  - Its 4k context caps the packed passages.
+  - It is the only post-norm model of the five. Each per-layer projection writes straight into `k_proj` and `v_proj` with no input norm to absorb scale, while the pre-norm models pass it through RMSNorm first.
 
-The three adapters merge into one five-model hub by a union of their weights. `merge.py` checks that every shared weight is identical across the inputs. On that hub, pairs that never shared a training run still work:
+The five-model hub keeps the original OLMo adapter.
+
+The three adapters merge into one five-model hub by a union of their weights. `merge.py` checks that every shared weight is identical across the inputs. On the merged hub, Q↔M reproduces `hub-1410` cell for cell. Pairs that never shared a training run still work. This hub uses the second Llama and GLM adapters and the original OLMo adapter:
 
 | Never co-trained | RACE | SQuAD | QuALITY |
 | --- | --- | --- | --- |
-| L↔O | .745 / .820 | .660 / .696 | .745 / .755 |
-| L↔G | .810 / .810 | .570 / .691 | .745 / .725 |
-| O↔G | .790 / .740 | .562 / .630 | .710 / .725 |
+| L↔O | .770 / .815 | .662 / .699 | .730 / .760 |
+| L↔G | .810 / .795 | .668 / .692 | .735 / .745 |
+| O↔G | .820 / .750 | .654 / .648 | .725 / .755 |
 | question-only floor | .55 to .61 | .15 to .19 | .41 to .64 |
 
-Mean agreement is .718 and retention is .884, against .793 and .94 for the trained Q↔M pair.
+Mean agreement is .735 and retention is .902, up from .718 and .884 with the first adapters. The trained Q↔M pair scores .793 and .94. The largest gain is SQuAD into GLM (.570 → .668 from Llama, .562 → .654 from OLMo).
 
 ## Agreement against retention, and the same-model reference
 
