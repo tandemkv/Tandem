@@ -15,7 +15,7 @@ residual input. The target's frozen input norm and K/V projections turn it into 
 with per-head normalized squared error; both language models run without gradients. Directions: A->B, B->A,
 and self-reconstruction A->A, B->B.
 
-  hub.py speed --length 8192           -> receiver-only time for hub + cache versus native prefill, per target
+  hub.py speed --length 8192 32768     -> receiver-only time for hub + cache versus native prefill, per target
   hub.py train --minutes 150 --out DIR  -> DIR/hub.pt, DIR/log.jsonl
 """
 import argparse
@@ -35,6 +35,9 @@ from transformers import DynamicCache
 from hub_kv import MODELS, kv_from_hidden, load, project, rotate
 
 WIDTH, SAMPLED, SLOTS, LATENT, WINDOW = 512, 8, 2, 8, 8
+# Tokens of overlap between tiles. Every hub block looks back WINDOW - 1 tokens, so 2 encoder blocks reach 14 tokens
+# back and 4 decoder blocks reach 28; with 32 the tiled output equals the untiled output.
+HALO = 32
 
 
 def sampled_layers(count, sampled=SAMPLED):
@@ -152,8 +155,14 @@ class Hub(nn.Module):
         hub.load_state_dict(saved['state'])
         return hub
 
-    def memory(self, source, states):
-        """Source memory [S, slots, d] from sampled residual states [sampled, S, hidden]."""
+    def memory(self, source, states, tile=None):
+        """Source memory [S, slots, d] from sampled residual states [sampled, S, hidden], in tiles if given."""
+        if tile and len(states[0]) > tile:
+            parts = []
+            for start in range(0, len(states[0]), tile):
+                low = max(0, start - HALO)
+                parts.append(self.memory(source, [s[low:start + tile] for s in states])[start - low:])
+            return torch.cat(parts)
         dtype = self.latent.dtype
         x = torch.stack([f(s.to(dtype)) for f, s in zip(self.inputs[source], states)], 1)  # [S, 8, d]
         x = torch.einsum('ps,nsd->npd', self.pool.softmax(-1), x)
@@ -184,17 +193,30 @@ class Hub(nn.Module):
         return mixed * (1 + scale[:, None]) + shift[:, None]
 
     def forward(self, source, target, states, embeddings, last, zero_memory=False, features=None, dropout=0.0,
-                slots_only=False):
+                slots_only=False, tile=None):
         """Per-layer residual inputs [layer, N, hidden] for target tokens; last[t] = latest source token for t.
 
-        zero_memory replaces the source memory with zeros: what the target side alone predicts.
+        zero_memory replaces the source memory with zeros: what the target side alone predicts. tile runs the
+        source and target in tiles of that many tokens, with the same result and bounded activation memory.
         """
-        memory = self.memory(source, states)
+        memory = self.memory(source, states, tile)
         if zero_memory:
             memory = torch.zeros_like(memory)
         e = embeddings.to(self.latent.dtype)
         if dropout and self.training:  # Hide some target tokens so the decoder must read the source memory.
             e = e * (torch.rand(len(e), 1, device=e.device) >= dropout)
+        if tile and len(e) > tile:
+            parts = []
+            for start in range(0, len(e), tile):
+                low, end = max(0, start - HALO), start + tile
+                part = self.decode(target, memory, e[low:end], last[low:end],
+                                   None if features is None else features[low:end], slots_only)
+                parts.append(part[start - low:] if slots_only else part[:, start - low:])
+            return torch.cat(parts, 0 if slots_only else 1)
+        return self.decode(target, memory, e, last, features, slots_only)
+
+    def decode(self, target, memory, e, last, features=None, slots_only=False):
+        """Per-layer residual inputs for target embeddings e, reading the source memory through last."""
         y = self.seed[target](e)[:, None] + self.latent  # [N, latent, d]
         own, own_mask = local_index(torch.arange(len(y), device=y.device), WINDOW, y.device)
         cross, cross_mask = local_index(last, WINDOW, y.device)
@@ -443,10 +465,10 @@ def speed(args):
             values.append((time.perf_counter() - start) * 1000)
         return sorted(values)[len(values) // 2]
 
-    for source, target in directions:
+    for source, target, length in [(s, t, n) for s, t in directions for n in args.length]:
         model = pair.models[target]
-        s_ids, s_off = tokenize(pair.tokenizers[source], text, args.length)
-        t_ids, t_off = tokenize(pair.tokenizers[target], text, args.length)
+        s_ids, s_off = tokenize(pair.tokenizers[source], text, length)
+        t_ids, t_off = tokenize(pair.tokenizers[target], text, length)
         suffix = pair.tokenizers[target]('\nQuestion: What is this about?\nAnswer:', add_special_tokens=False).input_ids
         states = pair.states(source, s_ids)
         picks = [states[i][0].to(torch.bfloat16) for i in hub.picks(pair.models[source].config.num_hidden_layers)]
@@ -460,7 +482,7 @@ def speed(args):
             model(input_ids=torch.tensor([t_ids + suffix], device=device), logits_to_keep=1)
 
         def hubbed():  # Native prefill of the lead tokens (if any), the hub for the rest.
-            x = hub(source, target, picks, embeddings, last, features=features)
+            x = hub(source, target, picks, embeddings, last, features=features, tile=args.tile)
             native = pair.states(target, t_ids[:lead]) if lead else None
             cache = DynamicCache(config=model.config)
             for layer in range(model.config.num_hidden_layers):
@@ -469,6 +491,7 @@ def speed(args):
             pos = torch.arange(len(t_ids), len(t_ids) + len(suffix), device=device)
             model(input_ids=torch.tensor([suffix], device=device), past_key_values=cache, cache_position=pos,
                   position_ids=pos[None], logits_to_keep=1)
+        torch.cuda.reset_peak_memory_stats()
         n, h = timed(native), timed(hubbed)
         memory = torch.cuda.max_memory_allocated() / 2 ** 30
         print(json.dumps({'source': source, 'target': target, 'tokens': len(t_ids), 'lead': lead, 'native_ms': n, 'hub_ms': h,
@@ -499,7 +522,8 @@ def main():
     parser.add_argument('--dropout', type=float, default=0.0, help='Share of target token embeddings hidden in training')
     parser.add_argument('--align', action='store_true', help='Character alignment bias in cross-attention')
     parser.add_argument('--ablate', action='store_true', help='With --resume: held error with and without memory')
-    parser.add_argument('--length', type=int, default=8192)
+    parser.add_argument('--length', type=int, nargs='+', default=[8192])
+    parser.add_argument('--tile', type=int, help='speed: run the hub in tiles of this many tokens')
     parser.add_argument('--limit', type=int, default=2048, help='Training tokens per text')
     parser.add_argument('--texts', type=int, default=20000)
     parser.add_argument('--held', type=int, default=16)

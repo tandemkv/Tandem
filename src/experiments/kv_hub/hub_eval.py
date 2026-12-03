@@ -10,12 +10,14 @@
 For each direction source->target and task, the passage is translated through the hub (the target's BOS stays
 native) and the target reads the question and options natively. RACE, QuALITY and BoolQ: the chosen label matches the
 target's own choice with a native passage cache. SQuAD short-span: first-line token F1 with the target's own
-greedy answer. Question-only (no passage) gives the floor.
+greedy answer. Question-only (no passage) gives the floor. race-16k and race-32k hide the RACE passage among
+RACE-train passages, about 15k and 30k tokens in all.
 
   hub_eval.py --hub DIR/hub.pt --count 200 --out DIR/eval.json
 """
 import argparse
 import json
+import random
 import re
 import sys
 from pathlib import Path
@@ -27,10 +29,12 @@ from hub import Hub, Pair, alignment, latest_source, tokenize
 from hub_kv import kv_from_hidden, project, rotate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_translation'))
+from data import Case  # noqa: E402
 from mcq import items, squad_scores  # noqa: E402
 
 TASKS = {'race': None, 'squad-short': None, 'quality': None}
 MAX_NEW = 24
+LONG = {'race-16k': 11000, 'race-32k': 22000}  # Words in all: about 15k and 30k tokens.
 # A sentence ends at a newline, or at a period before a space or the end, unless the period closes an initial or title.
 SENTENCE_END = re.compile(r'\n|(?<!\b[A-Z])(?<!\bSt)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bJr)(?<!\bSr)(?<!\bvs)(?<!\bMrs)\.(?=\s|$)')
 
@@ -44,6 +48,22 @@ def label_ids(tokenizer, labels):
     """The token each model emits for each label (' A', ' B', ... or ' yes', ' no') right after 'Answer:'."""
     base = tokenizer('Answer:', add_special_tokens=False).input_ids
     return [tokenizer(f'Answer:{label}', add_special_tokens=False).input_ids[len(base)] for label in labels]
+
+
+def long_race(words, count, offset, seed=20261203):
+    """RACE-high test items whose passage hides at a random place among RACE-train passages, `words` words in all."""
+    others = sorted({c.prompt[:c.prompt.rfind('\n\nQuestion: ')].removeprefix('Passage:\n')
+                     for c, _, _ in items('race-train', 5000)})
+    choose, out = random.Random(seed), []
+    for case, labels, gold in items('race', offset + count)[offset:]:
+        cut = case.prompt.rfind('\n\nQuestion: ')
+        parts = [case.prompt[:cut].removeprefix('Passage:\n')]
+        while sum(len(p.split()) for p in parts) < words:
+            parts.append(choose.choice(others))
+        choose.shuffle(parts)
+        prompt = 'Passage:\n' + '\n\n'.join(parts) + case.prompt[cut:]
+        out.append((Case(case.id, prompt, case.question), labels, gold))
+    return out
 
 
 @torch.no_grad()
@@ -73,7 +93,7 @@ def native_count(offsets, sink=0, lead=0.0):
 
 
 @torch.no_grad()
-def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None, sink=0, lead=0.0):
+def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None, sink=0, lead=0.0, tile=None):
     """The target cache for prefix: the first native_count tokens native (exact, by causality), the rest from the hub."""
     model = pair.models[target]
     s_ids, s_off = tokenize(pair.tokenizers[source], prefix, 10 ** 6)
@@ -83,13 +103,13 @@ def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None, 
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
     last = latest_source(s_off, t_off)
     features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
-    x = None if target in hub.direct_u else hub(source, target, picks, embeddings, last, zero_memory, features)
+    x = None if target in hub.direct_u else hub(source, target, picks, embeddings, last, zero_memory, features, tile=tile)
     n = native_count(t_off, sink, lead)
     native = pair.states(target, t_ids[:n]) if n else None
     positions = torch.arange(len(t_ids), device=model.device)
     cache = DynamicCache(config=model.config)
     if target in hub.direct_u:  # K/V straight from the hub; native tokens keep their own.
-        slots = hub(source, target, picks, embeddings, last, zero_memory, features, slots_only=True)
+        slots = hub(source, target, picks, embeddings, last, zero_memory, features, slots_only=True, tile=tile)
         kv = hub.direct_kv(target, hub.features(target, slots, embeddings))
         for layer in range(model.config.num_hidden_layers):
             k, v = kv[layer, 0], kv[layer, 1]
@@ -132,6 +152,7 @@ def main():
     parser.add_argument('--pairs', nargs='+', help='Only these source:target directions')
     parser.add_argument('--offset', type=int, default=0,
                         help='Skip the first rows of each sample (stage 2 picks checkpoints on the first 100)')
+    parser.add_argument('--tile', type=int, help='Run the hub in tiles of this many tokens (same result, less memory)')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--rows-out', type=Path, help='JSONL of generated answers (native, hub, bare, zeroed)')
     args = parser.parse_args()
@@ -152,7 +173,7 @@ def main():
         directions = [tuple(p.split(':')) for p in args.pairs]
     results, rows = {}, []
     for task in args.tasks:
-        cases = items(task, args.offset + args.count)[args.offset:]
+        cases = long_race(LONG[task], args.count, args.offset) if task in LONG else items(task, args.offset + args.count)[args.offset:]
         for source, target in directions:
             key, scores, floor, blind, kls = f'{task} {source}->{target}', [], [], [], []
             sentence, gold_line, gold_sentence, native_right, hub_right = [], [], [], [], []
@@ -164,9 +185,9 @@ def main():
                 generate = labels is None
                 reference = run_suffix(model, native_cache(pair, target, prefix), suffix, generate)
                 translated = run_suffix(model, hub_cache(pair, hub, source, target, prefix, gains=gains, sink=sink,
-                                                           lead=args.lead), suffix, generate)
-                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True, gains, sink, args.lead),
-                                    suffix, generate)
+                                                           lead=args.lead, tile=args.tile), suffix, generate)
+                zeroed = run_suffix(model, hub_cache(pair, hub, source, target, prefix, True, gains, sink, args.lead,
+                                                       args.tile), suffix, generate)
                 bos, _ = tokenize(tokenizer, '', 1)
                 bare = run_suffix(model, native_cache(pair, target, '') if bos else None, suffix, generate)
                 if generate:
