@@ -14,6 +14,7 @@ the sender's hidden states (hub), and with no passage (question only). Models lo
   play.py --hub hub-5fam-v2.pt --port 7860
 """
 import argparse
+import copy
 import random
 import time
 from pathlib import Path
@@ -22,9 +23,11 @@ import gradio as gr
 import torch
 
 import hub_eval
-from hub import Hub, Pair
-from hub_eval import hub_cache, native_cache, run_suffix, tokenize
-from hub_kv import load
+from transformers import DynamicCache
+
+from hub import Hub, Pair, latest_source
+from hub_eval import hub_cache, native_cache, native_count, run_suffix, tokenize
+from hub_kv import kv_from_hidden, load
 from mcq import items
 
 
@@ -63,12 +66,17 @@ class Models(Pair):
             self.models[name].requires_grad_(False)
 
 
-def timed(fn):
-    torch.cuda.synchronize()
-    start = time.perf_counter()
-    out = fn()
-    torch.cuda.synchronize()
-    return out, (time.perf_counter() - start) * 1000
+def timed(fn, repeats=3):
+    """Median milliseconds over repeats, after one warm-up call."""
+    fn()
+    values = []
+    for _ in range(repeats):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        fn()
+        torch.cuda.synchronize()
+        values.append((time.perf_counter() - start) * 1000)
+    return sorted(values)[len(values) // 2]
 
 
 def main():
@@ -80,6 +88,7 @@ def main():
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
     names = list(saved['configs'])
     hub = Hub.load(saved, 'cuda').eval()
+    fast = copy.deepcopy(hub).to(torch.bfloat16)  # Timed in bf16, as hub.py speed measures it.
     gains = {m: g.cuda() for m, g in saved['gains'].items()}
     sink = saved.get('sink', 0)
     models = Models(args.keep)
@@ -101,27 +110,50 @@ def main():
         prefix = f'Passage:\n{passage.strip()}'
         suffix = tokenizer(f'\n\nQuestion: {question.strip()}\nAnswer:', add_special_tokens=False).input_ids
         decode = lambda ids: tokenizer.decode(ids).strip()  # noqa: E731
-        s_ids = tokenize(models.tokenizers[source], prefix, 10 ** 6)[0]
-        for _ in range(2):  # Time the second run: the first after loading a model includes warm-up.
-            native, native_ms = timed(lambda: native_cache(models, target, prefix))
-            _, sender_ms = timed(lambda: models.states(source, s_ids))
-            translated, hub_ms = timed(lambda: hub_cache(models, hub, source, target, prefix, gains=gains, sink=sink,
-                                                         lead=lead / 100, tile=4096))
+        native = native_cache(models, target, prefix)
+        translated = hub_cache(models, hub, source, target, prefix, gains=gains, sink=sink, lead=lead / 100, tile=4096)
         bos, _ = tokenize(tokenizer, '', 1)
         bare = native_cache(models, target, '') if bos else None
         texts = [decode(run_suffix(model, cache, suffix, True)) for cache in (native, translated, bare)]
         if not raw:
             texts = [trim(t) for t in texts]
+        native_ms, receiver_ms, sender_ms = speed(source, target, prefix, suffix, lead / 100)
         tokens = len(tokenize(tokenizer, prefix, 10 ** 6)[0])
-        receiver_ms = max(hub_ms - sender_ms, 1e-3)  # hub_cache also runs the sender; take that part out.
         stats = (f'{tokens} passage tokens in {target}. Receiver prefill: native {native_ms:.0f} ms, '
-                 f'hub about {receiver_ms:.0f} ms (**{native_ms / receiver_ms:.1f}x**). Sender ({source}) prefill: '
+                 f'hub {receiver_ms:.0f} ms (**{native_ms / receiver_ms:.1f}x**; bf16, median of 3). Sender ({source}) prefill: '
                  f'{sender_ms:.0f} ms, which the sender pays anyway. Models on GPU: {", ".join(models.models)}.')
         if tokens < 2048:
             stats += ('\n\n*Short passage: below about 2k tokens the hub\'s fixed cost outweighs native prefill, so it '
                       'can be slower. The speedup grows with length (about 2-3x at 8k, 4-5x at 32k). In serving, '
                       'short passages would just be prefilled natively.*')
         return *texts, stats
+
+    @torch.no_grad()
+    def speed(source, target, prefix, suffix, lead):
+        """Receiver time to first token: native prefill against the bf16 hub, cache rebuild and suffix."""
+        model = models.models[target]
+        s_ids, s_off = tokenize(models.tokenizers[source], prefix, 10 ** 6)
+        t_ids, t_off = tokenize(models.tokenizers[target], prefix, 10 ** 6)
+        states = models.states(source, s_ids)
+        picks = [states[i][0].to(torch.bfloat16) for i in fast.picks(models.models[source].config.num_hidden_layers)]
+        last, n = latest_source(s_off, t_off), native_count(t_off, sink, lead)
+        positions = torch.arange(len(t_ids), device=model.device)
+        end = torch.arange(len(t_ids), len(t_ids) + len(suffix), device=model.device)
+
+        def native():
+            model(input_ids=torch.tensor([t_ids + suffix], device=model.device), logits_to_keep=1)
+
+        def hubbed():
+            embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
+            x = fast(source, target, picks, embeddings, last, tile=4096)
+            kept = models.states(target, t_ids[:n]) if n else None
+            cache = DynamicCache(config=model.config)
+            for layer in range(model.config.num_hidden_layers):
+                h = torch.cat((kept[layer][0].to(x.dtype), x[layer][n:])) if n else x[layer]
+                cache.update(*kv_from_hidden(model, layer, h, positions, gains[target][layer]), layer)
+            model(input_ids=torch.tensor([suffix], device=model.device), past_key_values=cache, cache_position=end,
+                  position_ids=end[None], logits_to_keep=1)
+        return timed(native), timed(hubbed), timed(lambda: models.states(source, s_ids))
 
     def example():
         case, _, golds = random.choice(squad)
