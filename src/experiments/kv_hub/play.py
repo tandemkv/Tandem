@@ -87,7 +87,7 @@ def main():
     contexts = sorted({c.prompt[:c.prompt.rfind('\n\nQuestion: ')].removeprefix('Passage:\n') for c, _, _ in squad})
 
     def trim(text):
-        """Cut a raw-prompt run-on where the model starts a new question or passage, , repeats "Answer:", or adds a "(Note" aside."""
+        """Cut a raw-prompt run-on: a new question or passage, a repeated "Answer:", or a "(Note" aside."""
         for stop in ('\nQuestion:', '\nPassage:', 'Question:', 'Answer:', '(Note'):
             if stop in text:
                 text = text[:text.index(stop)]
