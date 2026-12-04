@@ -27,13 +27,18 @@ MODELS = {  # name: (repo, revision)
     'glm': ('zai-org/glm-4-9b-chat-hf', '8599336fc6c125203efb2360bfaf4c80eef1d1bf'),
     'qwen3_14b': ('Qwen/Qwen3-14B', '40c069824f4251a91eefaf281ebe4c544efd3e18'),  # Same tokenizer as Qwen3-4B.
 }
+# Config fixes applied at load. The HF conversion of GLM-4-9B-chat keeps rope_theta 10000, but the original model
+# scales the RoPE base by rope_ratio 500 (zai-org/glm-4-9b-chat, modeling_chatglm.py), so the true base is 5e6.
+# Hubs trained before this fix (GLM adapters up to v2glm2) were trained against rope_theta 10000.
+OVERRIDES = {'glm': {'rope_theta': 5_000_000.0}}
 
 
-def load(name, device='cuda', dtype=torch.bfloat16):
+def load(name, device='cuda', dtype=torch.bfloat16, overrides=True):
     repo, revision = MODELS[name]
     tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision)
-    model = AutoModelForCausalLM.from_pretrained(repo, revision=revision, dtype=dtype,
-                                                 attn_implementation='sdpa').to(device).eval()
+    extra = OVERRIDES.get(name, {}) if overrides else {}
+    model = AutoModelForCausalLM.from_pretrained(repo, revision=revision, dtype=dtype, attn_implementation='sdpa',
+                                                 **extra).to(device).eval()
     return tokenizer, model
 
 
