@@ -213,6 +213,9 @@ def main():
                     blind.append(float(pick(zeroed) == pick(reference)))
                     p, q = reference[ids].log_softmax(-1), translated[ids].log_softmax(-1)
                     kls.append((p.exp() * (p - q)).sum().item())
+                    rows.append({'task': task, 'source': source, 'target': target, 'gold': gold, 'ids': ids,
+                                 **{k: [round(x, 3) for x in v[ids].tolist()] for k, v in
+                                    (('ref', reference), ('hub', translated), ('bare', bare), ('zero', zeroed))}})
             results[key] = {'agreement': sum(scores) / len(scores), 'question_only': sum(floor) / len(floor),
                             'zero_memory': sum(blind) / len(blind), 'cases': len(scores)}
             if sentence:
