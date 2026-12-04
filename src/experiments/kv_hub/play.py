@@ -28,6 +28,22 @@ from hub_kv import load
 from mcq import items
 
 
+BRIDGE = (
+    'The Halvorsen Bridge opened on 14 March 1987 after six years of construction. It spans 1,284 metres across the '
+    'Vestre Fjord and cost 412 million kroner, nearly double the original estimate of 230 million. The chief engineer, '
+    'Ingrid Solberg, later wrote that the delays came from two collapses of the temporary scaffolding in 1983 and '
+    '1985. Traffic averaged 9,400 vehicles a day in its first year and passed 21,000 by 2010. A toll of 35 kroner per '
+    'car was charged until 2004, when the regional government paid off the remaining debt.')
+BIDDERS = (
+    'Three companies bid for the Larkspur rail contract in 2019. Mertens Group, based in Antwerp, offered to build '
+    'the line for 2.3 billion euros in 41 months. Okafor Engineering, from Lagos, bid 1.9 billion euros but needed 56 '
+    'months. Daichi Works of Osaka proposed 2.7 billion euros and the fastest schedule, 33 months. The selection '
+    'panel, chaired by transport minister Lena Vogt, weighted cost at 60 percent and speed at 40 percent. Okafor '
+    'Engineering won on points, but its chief executive, Samuel Okafor, resigned in 2021 after a dispute over steel '
+    'prices, and Mertens Group took over the remaining work. The line finally opened in August 2024, 14 months later '
+    'than Okafor\'s original schedule, at a final cost of 2.6 billion euros.')
+
+
 class Models(Pair):
     """Pair that loads models on first use and drops the least recently used past `keep`."""
 
@@ -59,7 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--hub', type=Path, required=True)
     parser.add_argument('--port', type=int, default=7860)
-    parser.add_argument('--keep', type=int, default=3, help='Models kept on the GPU at once')
+    parser.add_argument('--keep', type=int, default=2, help='Models kept on the GPU at once')
     args = parser.parse_args()
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
     names = list(saved['configs'])
@@ -68,28 +84,43 @@ def main():
     sink = saved.get('sink', 0)
     models = Models(args.keep)
     squad = items('squad', 500)
+    contexts = sorted({c.prompt[:c.prompt.rfind('\n\nQuestion: ')].removeprefix('Passage:\n') for c, _, _ in squad})
+
+    def trim(text):
+        """Cut a raw-prompt run-on where the model starts a new question or passage, , repeats "Answer:", or adds a "(Note" aside."""
+        for stop in ('\nQuestion:', '\nPassage:', 'Question:', 'Answer:', '(Note'):
+            if stop in text:
+                text = text[:text.index(stop)]
+        return text.strip()
 
     @torch.no_grad()
-    def answer(source, target, passage, question, lead, max_new):
+    def answer(source, target, passage, question, lead, max_new, raw):
         models.need(source, target)
         hub_eval.MAX_NEW = int(max_new)
         tokenizer, model = models.tokenizers[target], models.models[target]
         prefix = f'Passage:\n{passage.strip()}'
         suffix = tokenizer(f'\n\nQuestion: {question.strip()}\nAnswer:', add_special_tokens=False).input_ids
         decode = lambda ids: tokenizer.decode(ids).strip()  # noqa: E731
-        native, native_ms = timed(lambda: native_cache(models, target, prefix))
-        (_, sender_ms) = timed(lambda: models.states(source, tokenize(models.tokenizers[source], prefix, 10 ** 6)[0]))
-        translated, hub_ms = timed(lambda: hub_cache(models, hub, source, target, prefix, gains=gains, sink=sink,
-                                                     lead=lead / 100, tile=4096))
+        s_ids = tokenize(models.tokenizers[source], prefix, 10 ** 6)[0]
+        for _ in range(2):  # Time the second run: the first after loading a model includes warm-up.
+            native, native_ms = timed(lambda: native_cache(models, target, prefix))
+            _, sender_ms = timed(lambda: models.states(source, s_ids))
+            translated, hub_ms = timed(lambda: hub_cache(models, hub, source, target, prefix, gains=gains, sink=sink,
+                                                         lead=lead / 100, tile=4096))
         bos, _ = tokenize(tokenizer, '', 1)
         bare = native_cache(models, target, '') if bos else None
         texts = [decode(run_suffix(model, cache, suffix, True)) for cache in (native, translated, bare)]
+        if not raw:
+            texts = [trim(t) for t in texts]
         tokens = len(tokenize(tokenizer, prefix, 10 ** 6)[0])
         receiver_ms = max(hub_ms - sender_ms, 1e-3)  # hub_cache also runs the sender; take that part out.
         stats = (f'{tokens} passage tokens in {target}. Receiver prefill: native {native_ms:.0f} ms, '
-                 f'hub about {receiver_ms:.0f} ms ({native_ms / receiver_ms:.1f}x). Sender ({source}) prefill: '
-                 f'{sender_ms:.0f} ms, which the sender pays anyway. Single runs: the first call after loading is slow. '
-                 f'Models on GPU: {", ".join(models.models)}.')
+                 f'hub about {receiver_ms:.0f} ms (**{native_ms / receiver_ms:.1f}x**). Sender ({source}) prefill: '
+                 f'{sender_ms:.0f} ms, which the sender pays anyway. Models on GPU: {", ".join(models.models)}.')
+        if tokens < 2048:
+            stats += ('\n\n*Short passage: below about 2k tokens the hub\'s fixed cost outweighs native prefill, so it '
+                      'can be slower. The speedup grows with length (about 2-3x at 8k, 4-5x at 32k). In serving, '
+                      'short passages would just be prefilled natively.*')
         return *texts, stats
 
     def example():
@@ -97,26 +128,49 @@ def main():
         cut = case.prompt.rfind('\n\nQuestion: ')
         return case.prompt[:cut].removeprefix('Passage:\n'), case.question, ' | '.join(golds)
 
+    def long_example(words=3500):
+        """A SQuAD question whose passage hides among other SQuAD passages, about 4.5k tokens in all."""
+        case, _, golds = random.choice(squad)
+        cut = case.prompt.rfind('\n\nQuestion: ')
+        parts = [case.prompt[:cut].removeprefix('Passage:\n')]
+        while sum(len(p.split()) for p in parts) < words:
+            parts.append(random.choice(contexts))
+        random.shuffle(parts)
+        return '\n\n'.join(parts), case.question, ' | '.join(golds)
+
+    presets = {
+        'Long passage (about 4.5k tokens, shows the speedup)': long_example,
+        'Single facts (works well)': lambda: (BRIDGE, 'How much did the bridge cost?', '412 million kroner'),
+        'Stress test: three bidders (known weak spot)': lambda: (
+            BIDDERS, 'Summarize what happened to the contract in two sentences.',
+            'Okafor Engineering won; its CEO resigned in 2021 and Mertens Group took over'),
+    }
+
     with gr.Blocks(title='Tandem hub') as page:
         gr.Markdown('**Tandem hub.** The receiver reads a passage cache translated from the sender. '
-                    'Compare with the receiver reading the passage itself.')
+                    'Compare with the receiver reading the passage itself. It does single-fact lookup well; it mixes '
+                    'up facts across similar entities, arithmetic and summaries (try the stress test).')
         with gr.Row():
             source = gr.Dropdown(names, value=names[0], label='Sender (encodes the passage)')
             target = gr.Dropdown(names, value=names[1], label='Receiver (answers)')
             lead = gr.Slider(0, 50, value=0, step=5, label='Passage kept native (%)')
             max_new = gr.Slider(8, 128, value=48, step=8, label='Max answer tokens')
+        with gr.Row():
+            preset = gr.Dropdown(list(presets), value=None, label='Load an example')
+            sample = gr.Button('Random SQuAD example')
         passage = gr.Textbox(lines=10, label='Passage')
         question = gr.Textbox(label='Question')
-        gold = gr.Textbox(label='Gold answers (examples only)', interactive=False)
+        gold = gr.Textbox(label='Gold answer (examples only)', interactive=False)
         with gr.Row():
             run = gr.Button('Answer', variant='primary')
-            sample = gr.Button('Random SQuAD example')
+            raw = gr.Checkbox(False, label='Show raw output (no trimming of run-ons)')
         with gr.Row():
             outputs = [gr.Textbox(label='Native (reads the passage)'), gr.Textbox(label='Hub (translated cache)'),
                        gr.Textbox(label='Question only')]
         stats = gr.Markdown()
-        run.click(answer, [source, target, passage, question, lead, max_new], [*outputs, stats])
+        run.click(answer, [source, target, passage, question, lead, max_new, raw], [*outputs, stats])
         sample.click(example, [], [passage, question, gold])
+        preset.change(lambda name: presets[name]() if name else (gr.update(),) * 3, [preset], [passage, question, gold])
     page.queue(default_concurrency_limit=1).launch(server_name='127.0.0.1', server_port=args.port)
 
 
