@@ -247,6 +247,37 @@ class Hub(nn.Module):
             return e[None] + torch.bmm(mixed, self.layer_outputs[target]) + self.layer_biases[target]
         return e[None] + self.outputs[target](mixed)  # Residual around the token embedding.
 
+def layered(saved, models):
+    """The saved hub with each model's shared output projection copied to every target layer: same outputs."""
+    state, shape = dict(saved['state']), dict(saved.get('shape', {}))
+    shape['layered'] = list(shape.get('layered', []))
+    for m in models:
+        if m in shape['layered']:
+            continue
+        weight, bias = state.pop(f'outputs.{m}.weight'), state.pop(f'outputs.{m}.bias')
+        layers = saved['configs'][m]['layers']
+        state[f'layer_outputs.{m}'] = weight.T[None].repeat(layers, 1, 1).contiguous()
+        state[f'layer_biases.{m}'] = bias[None, None].repeat(layers, 1, 1).contiguous()
+        shape['layered'].append(m)
+    return {**saved, 'state': state, 'shape': shape}
+
+def widen(state, hub, pad=-3.0):
+    """A saved state reshaped for `hub`: wider cross-attention windows and per-layer projections.
+
+    Shared output projections are copied to every target layer (same outputs). A cross-attention key bias trained on
+    a narrower window is centred per head, and the new, older keys get bias `pad`, so most attention stays on the
+    keys the hub was trained on while gradients still reach the new ones.
+    """
+    state = layered({'state': state, 'configs': {m: {'layers': len(hub.mix[m])} for m in hub.names}},
+                    [m for m in hub.shape['layered'] if f'outputs.{m}.weight' in state])['state']
+    for name, value in hub.state_dict().items():
+        old = state.get(name)
+        if name.endswith('.bias') and name.startswith('decoder.') and old is not None and old.shape != value.shape:
+            old = old - old.mean(-1, keepdim=True)
+            new = torch.full((old.shape[0], value.shape[1] - old.shape[1]), pad, dtype=old.dtype, device=old.device)
+            state[name] = torch.cat((new, old), 1)  # Keys run oldest first: the old window is the newest part.
+    return state
+
 
 def latest_source(source_offsets, target_offsets):
     """For each target token, the index of the last source token starting before the target token ends."""
@@ -390,8 +421,12 @@ def train(args):
     resumed = torch.load(args.resume, map_location=device, weights_only=False) if args.resume else {}
     if args.new:  # Add a model to a trained hub: only its own layers learn.
         hub.onboard(resumed['state'], args.new)
-    elif args.resume:  # Continue stage 1 from a saved hub with a fresh schedule.
-        hub.load_state_dict(resumed['state'])
+    elif args.resume:  # Continue stage 1 from a saved hub with a fresh schedule, widened to this shape.
+        missing, unexpected = hub.load_state_dict(widen(resumed['state'], hub), strict=False)
+        assert not unexpected and all(n.startswith('align.') for n in missing), (missing, unexpected)
+        if missing:  # A new alignment bias starts at zero, so the hub starts from the saved one's outputs.
+            nn.init.zeros_(hub.align.weight)
+            nn.init.zeros_(hub.align.bias)
     trainable = [p for p in hub.parameters() if p.requires_grad]
     print(f'hub parameters {sum(p.numel() for p in hub.parameters()) / 1e6:.1f}M, '
           f'trainable {sum(p.numel() for p in trainable) / 1e6:.1f}M', flush=True)

@@ -46,6 +46,11 @@ QUESTIONS = [
     ('Who resigned in 2021?', 'Samuel Okafor'),
     ('Which company took over the remaining work?', 'Mertens Group'),
 ]
+STRESS = [  # Informational, reported apart: arithmetic across entities and two facts in order.
+    ('How much more did Daichi Works bid than Okafor Engineering?', '0.8 billion euros'),
+    ('Which company originally won the contract, and which company later took over the work?',
+     'Okafor Engineering, Mertens Group'),
+]
 CUE = 'Answer with only the exact short span from the passage, nothing else.'
 
 
@@ -74,14 +79,19 @@ def main():
         tokenizer, model = pair.tokenizers[target], pair.models[target]
         native = native_cache(pair, target, prefix)
         translated = hub_cache(pair, hub, source, target, prefix, gains=gains, sink=saved.get('sink', 0))
-        scores = {'native': [], 'hub': [], 'agreement': []}
-        for question, gold in QUESTIONS:
+        scores = {'native': [], 'hub': [], 'agreement': [], 'stress_native': [], 'stress_hub': []}
+        for question, gold in QUESTIONS + STRESS:
+            stress = (question, gold) in STRESS
             suffix = tokenizer(f'\n\nQuestion: {question}\n{CUE}\nAnswer:', add_special_tokens=False).input_ids
             answers = [first_sentence(tokenizer.decode(run_suffix(model, cache, suffix, True)))
                        for cache in (native, translated)]
-            scores['native'].append(recall(answers[0], gold))
-            scores['hub'].append(recall(answers[1], gold))
-            scores['agreement'].append(squad_scores(answers[1], [answers[0]])[1])
+            if stress:
+                scores['stress_native'].append(recall(answers[0], gold))
+                scores['stress_hub'].append(recall(answers[1], gold))
+            else:
+                scores['native'].append(recall(answers[0], gold))
+                scores['hub'].append(recall(answers[1], gold))
+                scores['agreement'].append(squad_scores(answers[1], [answers[0]])[1])
             rows.append({'source': source, 'target': target, 'question': question, 'gold': gold,
                          'native': answers[0], 'hub': answers[1]})
         results[f'{source}->{target}'] = {k: sum(v) / len(v) for k, v in scores.items()}

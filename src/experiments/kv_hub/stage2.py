@@ -29,7 +29,7 @@ from pathlib import Path
 import torch
 from transformers import DynamicCache
 
-from hub import Hub, Pair, alignment, latest_source, pre_rope, tokenize
+from hub import Hub, Pair, alignment, latest_source, pre_rope, tokenize, layered
 from hub_eval import SENTENCE_END, first_sentence, hub_cache, label_ids, native_cache, native_count, run_suffix
 from hub_kv import rotate
 
@@ -168,21 +168,6 @@ def loss_for(pair, hub, gains, source, target, kind, prefix, rest, limit=PREFIX,
     reverse = (student.exp() * (student - teacher)).sum(-1)[answer:]
     head = 0.25 * forward[:answer].mean() if answer else 0.0
     return head + (weights * (0.3 * forward[answer:] + 0.7 * reverse)).sum() / weights.sum()
-
-
-def layered(saved, models):
-    """The saved hub with each model's shared output projection copied to every target layer: same outputs."""
-    state, shape = dict(saved['state']), dict(saved.get('shape', {}))
-    shape['layered'] = list(shape.get('layered', []))
-    for m in models:
-        if m in shape['layered']:
-            continue
-        weight, bias = state.pop(f'outputs.{m}.weight'), state.pop(f'outputs.{m}.bias')
-        layers = saved['configs'][m]['layers']
-        state[f'layer_outputs.{m}'] = weight.T[None].repeat(layers, 1, 1).contiguous()
-        state[f'layer_biases.{m}'] = bias[None, None].repeat(layers, 1, 1).contiguous()
-        shape['layered'].append(m)
-    return {**saved, 'state': state, 'shape': shape}
 
 
 @torch.no_grad()
