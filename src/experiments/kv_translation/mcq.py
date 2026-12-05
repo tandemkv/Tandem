@@ -48,6 +48,7 @@ TASKS = {  # name: (dataset, revision, file)
                           'plain_text/train-00000-of-00001.parquet'),
     'race-train': ('ehovy/race', '2fec9fd81f1dc971569a9b729c43f2f0e6436637', 'high/train-00000-of-00001.parquet'),
     'squad-train': ('rajpurkar/squad', '7b6d24c440a36b6815f21b70d25016731768db1f', 'plain_text/train-00000-of-00001.parquet'),
+    'drop-train': ('ucinlp/drop', '95cda593fae71b60b5b19f82de3fcf3298c1239c', 'data/train-00000-of-00001.parquet'),
 }
 LETTERS = 'ABCD'
 QUALITY_WORDS = 4500

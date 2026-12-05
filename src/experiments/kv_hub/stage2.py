@@ -38,7 +38,7 @@ from data import bridge_train_cases, wiki_cases  # noqa: E402
 from mcq import items, squad_scores  # noqa: E402
 from train_keys import train_cases  # noqa: E402
 
-OWN = ('inputs.', 'seed.', 'mix.', 'film.', 'outputs.')  # Per-model hub parameters; the rest is shared.
+OWN = ('inputs.', 'seed.', 'mix.', 'film.', 'outputs.', 'layer_outputs.', 'layer_biases.')  # Per-model; the rest is shared.
 PREFIX, CONTINUATION, ANSWER = 1536, 64, 24
 TRAINED_ROWS = 30000  # prompts() trains on the first rows of each train split; the picker reads past them.
 
@@ -56,8 +56,12 @@ def packed(prompt, contexts, choose, words=(2500, 4000)):
     return 'Passage:\n' + '\n\n'.join(parts) + prompt[cut:]
 
 
-def prompts(seed=20261201, words=1500, pack=0.0, pack_words=(2500, 4000)):
-    """An endless mix of (kind, prefix text, native text): QA .80 (Hotpot .35, SQuAD .25, RACE .20), WikiText .20."""
+MIX = {'hotpot': .35, 'squad': .25, 'race': .20, 'wiki': .20, 'drop': 0.0}
+
+
+def prompts(seed=20261201, words=1500, pack=0.0, pack_words=(2500, 4000), mix=None):
+    """An endless mix of (kind, prefix text, native text), drawn by the shares in `mix` (default MIX)."""
+    mix = mix or MIX
     fit, _ = train_cases()
     hotpot = [(c.prompt, c.split_at) for c in fit] + \
              [(c.prompt, c.split_at) for c in bridge_train_cases()[:-300]] + \
@@ -65,14 +69,15 @@ def prompts(seed=20261201, words=1500, pack=0.0, pack_words=(2500, 4000)):
     squad = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('squad-train', 30000)]
     contexts = sorted({p[:p.rfind('\n\nQuestion: ')].removeprefix('Passage:\n') for p, _ in squad})
     race = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('race-train', 30000)]
+    drop = [(c.prompt, '\n\nQuestion: ') for c, _, _ in items('drop-train', 80000)] if mix.get('drop') else []
     wiki = [c.prompt.split('\n\nQuestion: ')[0].removeprefix('Passage:\n') for c in wiki_cases(8000, words=words)]
     choose = random.Random(seed)
-    for pool in (hotpot, squad, race, wiki):
+    for pool in (hotpot, squad, race, wiki, drop):
         choose.shuffle(pool)
-    streams = {'hotpot': iter(hotpot), 'squad': iter(squad), 'race': iter(race), 'wiki': iter(wiki)}
+    streams = {'hotpot': iter(hotpot), 'squad': iter(squad), 'race': iter(race), 'wiki': iter(wiki), 'drop': iter(drop)}
+    kinds = [k for k, share in mix.items() if share]
     while True:
-        u = choose.random()
-        kind = 'hotpot' if u < .35 else 'squad' if u < .60 else 'race' if u < .80 else 'wiki'
+        kind = choose.choices(kinds, [mix[k] for k in kinds])[0]
         item = next(streams[kind])
         if kind == 'squad' and choose.random() < pack:  # Long-passage retrieval: the answer is in one of many.
             item = (packed(item[0], contexts, choose, pack_words), item[1])
@@ -163,6 +168,21 @@ def loss_for(pair, hub, gains, source, target, kind, prefix, rest, limit=PREFIX,
     reverse = (student.exp() * (student - teacher)).sum(-1)[answer:]
     head = 0.25 * forward[:answer].mean() if answer else 0.0
     return head + (weights * (0.3 * forward[answer:] + 0.7 * reverse)).sum() / weights.sum()
+
+
+def layered(saved, models):
+    """The saved hub with each model's shared output projection copied to every target layer: same outputs."""
+    state, shape = dict(saved['state']), dict(saved.get('shape', {}))
+    shape['layered'] = list(shape.get('layered', []))
+    for m in models:
+        if m in shape['layered']:
+            continue
+        weight, bias = state.pop(f'outputs.{m}.weight'), state.pop(f'outputs.{m}.bias')
+        layers = saved['configs'][m]['layers']
+        state[f'layer_outputs.{m}'] = weight.T[None].repeat(layers, 1, 1).contiguous()
+        state[f'layer_biases.{m}'] = bias[None, None].repeat(layers, 1, 1).contiguous()
+        shape['layered'].append(m)
+    return {**saved, 'state': state, 'shape': shape}
 
 
 @torch.no_grad()
@@ -266,6 +286,10 @@ def main():
     parser.add_argument('--pack-words', type=int, nargs=2, default=[2500, 4000], help='Packed prompt length range')
     parser.add_argument('--leads', type=float, nargs='+', default=[0.0],
                         help='Native-lead shares, one drawn per prompt (e.g. 0 0 .15 .25)')
+    parser.add_argument('--mix', type=float, nargs=5, metavar=('HOTPOT', 'SQUAD', 'RACE', 'WIKI', 'DROP'),
+                        help=f'Training prompt shares (default {list(MIX.values())})')
+    parser.add_argument('--layered', nargs='*', default=[],
+                        help='Give these models one output projection per target layer, copied from the shared one')
     parser.add_argument('--new', help='Train only this model\'s own hub layers and gains (stage 2 after onboarding)')
     parser.add_argument('--seed', type=int, default=20261201, help='Prompt stream order (change it when resuming)')
     parser.add_argument('--out', type=Path, required=True)
@@ -274,6 +298,8 @@ def main():
     saved = torch.load(args.hub, map_location='cpu', weights_only=False)
     pair = Pair(list(saved['configs']))
     device = next(iter(pair.models.values())).device
+    if args.layered:
+        saved = layered(saved, args.layered)
     hub = Hub.load(saved, device)
     sink = saved.get('sink', 0)
     names = list(pair.models)
@@ -306,7 +332,8 @@ def main():
                 names[0]: [(names[1], names[0])] * 3 + [(names[0], names[0])]}
         directions = None
     draw = random.Random(args.seed + 1)
-    stream, log = prompts(args.seed, args.words, args.pack, args.pack_words), (args.out / 'log.jsonl').open('a')
+    mix = dict(zip(MIX, args.mix)) if args.mix else None
+    stream, log = prompts(args.seed, args.words, args.pack, args.pack_words, mix), (args.out / 'log.jsonl').open('a')
 
     def save(step, record):
         log.write(json.dumps(record) + '\n')
