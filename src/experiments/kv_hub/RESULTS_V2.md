@@ -134,7 +134,7 @@ All numbers in this section use `hub-5fam-v3`.
 | Q→G | .75 | .70 | .61 / .62 |
 | G→Q | .81 | .76 | .61 |
 
-Training passages never exceed about 6k tokens, so agreement decays gradually past that: .75 to .85 at 16k, .70 to .78 at 32k. For Q↔G, the hub keeps 86% to 91% of native gold accuracy at both lengths (Q→G .70 against native .77 / .81; G→Q .67 against .77 / .74).
+Training passages never exceed about 6k tokens, so agreement decays gradually past that: .75 to .85 at 16k, .70 to .78 at 32k. The hub keeps 81% to 91% of native gold accuracy at both lengths: Q→L .84 / .81, L→Q .88 / .89, Q→G .91 / .86, G→Q .87 / .91 (16k / 32k).
 
 **Speed** (receiver time to first token against native prefill, bf16, H100, 4096-token tiles):
 
