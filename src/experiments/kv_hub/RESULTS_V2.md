@@ -106,7 +106,7 @@ A third GLM adapter, trained from scratch against the corrected model with the s
 | BoolQ, all 20 directions | .844 | .858 | Into G .780 → .83 to .87 |
 | DROP into G (Q / M, n=100) | .413 / .416 | .272 / .263 | Native GLM DROP gold also fell, .370 → .315 |
 
-Retention into GLM on QuALITY falls (.97 → .86) only because native GLM improved more than the hub: hub gold rose .69 → .735. DROP into GLM is the one regression.
+Retention into GLM on QuALITY falls (.97 → .86) only because native GLM improved more than the hub: hub gold rose .69 → .735. DROP agreement into GLM fell, but hub gold into GLM held (.231 → .236 from Q, .289 → .276 from M). Native GLM itself answers DROP differently with the corrected base (gold .370 → .315), so the reference moved, not the hub.
 
 ## Agreement against retention, and the same-model reference
 
@@ -134,7 +134,7 @@ All numbers in this section use `hub-5fam-v3`.
 | Q→G | .75 | .70 | .61 / .62 |
 | G→Q | .81 | .76 | .61 |
 
-Training passages never exceed about 6k tokens. Q→G at 16k is .75 agreement and .70 hub gold, against .77 native gold.
+Training passages never exceed about 6k tokens, so agreement decays gradually past that: .75 to .85 at 16k, .70 to .78 at 32k. For Q↔G, the hub keeps 86% to 91% of native gold accuracy at both lengths (Q→G .70 against native .77 / .81; G→Q .67 against .77 / .74).
 
 **Speed** (receiver time to first token against native prefill, bf16, H100, 4096-token tiles):
 
