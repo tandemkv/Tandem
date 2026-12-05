@@ -86,6 +86,28 @@ The three adapters merge into one five-model hub by a union of their weights. `m
 
 Mean agreement is .735 and retention is .902, up from .718 and .884 with the first adapters. The trained Q↔M pair scores .793 and .94. The largest gain is SQuAD into GLM (.570 → .668 from Llama, .562 → .654 from OLMo).
 
+## GLM's RoPE base was wrong
+
+The Hugging Face conversion `zai-org/glm-4-9b-chat-hf` sets `rope_theta` to 10000, at our pinned revision and on main. The original `zai-org/glm-4-9b-chat` multiplies that base by `rope_ratio` 500, so the true base is 5,000,000. Every GLM number above used the wrong base. `hub_kv.load` now overrides it.
+
+The wrong base barely shows on short passages and breaks long ones. Native GLM gold on 100 RACE questions, with the passage alone or hidden among other RACE passages:
+
+| `rope_theta` | RACE | BoolQ | RACE in 16k tokens | RACE in 32k tokens |
+| --- | --- | --- | --- | --- |
+| 10,000 (HF config) | .850 | .930 | .360 (one letter 94%) | .340 (one letter 98%) |
+| 5,000,000 (original) | .830 | .910 | .780 | .780 |
+
+A third GLM adapter, trained from scratch against the corrected model with the same recipe as the second (Stage 2 packs 2500-4000 words; 3000-5500 ran out of memory), replaces it in the five-model hub (`hub-5fam-v3`). Agreement, second adapter → third:
+
+| Cells | Before | After | Notes |
+| --- | --- | --- | --- |
+| Q/M ↔ G (12 cells) | .782 | .794 | RACE into G .810 / .820 → .850 / .845. Native GLM QuALITY .715 → .855. |
+| Never co-trained (L↔O, L↔G, O↔G) | .735 | .744 | L→G SQuAD .668 → .705, QuALITY .735 → .780 |
+| BoolQ, all 20 directions | .844 | .858 | Into G .780 → .83 to .87 |
+| DROP into G (Q / M, n=100) | .413 / .416 | .272 / .263 | Native GLM DROP gold also fell, .370 → .315 |
+
+Retention into GLM on QuALITY falls (.97 → .86) only because native GLM improved more than the hub: hub gold rose .69 → .735. DROP into GLM is the one regression.
+
 ## Agreement against retention, and the same-model reference
 
 Retention is gold accuracy with the translated cache divided by gold accuracy with the native cache:
@@ -96,6 +118,56 @@ Retention is gold accuracy with the translated cache divided by gold accuracy wi
 Long-passage QuALITY is where retention is lost.
 
 Translating a model's own cache back into itself (Q→Q, M→M, L→L) averages .797 agreement, about the same as Q↔M cross-family (.793). Zero-shot DROP, which is never trained on, averages .434 F1 against the native answer over the six Q/M/L cross directions, with floors of .06 to .14.
+
+## Yes/no questions, long passages and speed
+
+All numbers in this section use `hub-5fam-v3`.
+
+**BoolQ** (never trained on, scored on the label log-probabilities of " yes" and " no"). Over all 20 directions, agreement is .858 against a question-only floor of .723, and retention is .890. Q↔M reaches .890 / .948 (agreement / retention). Into GLM is the weakest target. With the corrected RoPE base, the hub's "yes" share into GLM fell from 95% to 85%, but it still says "yes" more often than native GLM does.
+
+**Long passages.** A RACE passage is hidden among other RACE-train passages (n=100). The hub runs in 4096-token tiles with a 32-token overlap, which gives exactly the untiled output.
+
+| Direction | 16k tokens | 32k tokens | Question-only floor |
+| --- | --- | --- | --- |
+| Q→L | .76 | .70 | .57 |
+| L→Q | .85 | .78 | .61 |
+| Q→G | .75 | .70 | .61 / .62 |
+| G→Q | .81 | .76 | .61 |
+
+Training passages never exceed about 6k tokens. Q→G at 16k is .75 agreement and .70 hub gold, against .77 native gold.
+
+**Speed** (receiver time to first token against native prefill, bf16, H100, 4096-token tiles):
+
+| Direction | 8k | 16k | 32k |
+| --- | --- | --- | --- |
+| Q→L | 2.11x | 2.76x | 3.87x |
+| M→L | | | 3.87x |
+| L→M | | | 3.99x |
+| Q→G | | | 4.99x |
+
+## What the hub carries, and what it does not
+
+Agreement counts questions the receiver can answer without the passage. Context-required recall (CRR) keeps only questions the native receiver gets right and the question-only receiver gets wrong, then asks whether the hub agrees with native. These are on 100 rows per cell over 12 directions:
+
+- **SQuAD:** CRR recall .68.
+- **DROP:** CRR recall .46. Answers copied from the passage score .48, computed answers .22.
+- **BoolQ:** CRR recall .69 to .94, except into GLM. Into GLM it was .17 with the wrong RoPE base and is .42 / .58 (from Q / M) with the corrected one.
+
+When the hub disagrees with native:
+
+- **SQuAD:** 48% are paraphrases where the hub still matches gold, and 39% pick a different span from the passage.
+- **DROP:** 39% give a number that is not in the passage, and 26% pick a different span.
+- **Fallback to the receiver's own prior knowledge:** 1 to 5%.
+
+By hand, through `play.py`:
+
+- **Single facts:** 24 of 24 lookups right.
+- **A passage with three similar bidders:**
+  - Lookups were right but sometimes bound to the wrong entity.
+  - Arithmetic over two facts was right 1 time in 3.
+  - Two-sentence summaries reversed who won in 3 of 3.
+
+The hub carries single-hop lookup and multiple-choice reading. It does not reliably carry which fact belongs to which entity, or arithmetic across facts.
 
 ## Adding a model without training
 
