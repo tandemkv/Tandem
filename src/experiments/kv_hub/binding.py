@@ -8,8 +8,9 @@
 """Entity binding: 12 questions on one passage where three bidders each have their own city, price and schedule.
 
 Each answer belongs to one entity and the passage names the other two in the same way, so picking the wrong
-entity's fact counts as wrong. Scored by first-sentence token F1 against the answer fixed by the passage, for the
-native cache and the hub cache, and by agreement between the two.
+entity's fact counts as wrong. Scored by recall: the share of the gold answer's tokens in the first sentence of the
+reply (Qwen3 often quotes the whole sentence that holds the fact), for the native and the hub cache. Agreement is
+token F1 between the two replies.
 
   binding.py --hub hub.pt --pairs qwen3:mistral mistral:qwen3 --out DIR/binding.json
 """
@@ -21,7 +22,7 @@ import torch
 
 from hub import Hub, Pair
 from hub_eval import first_sentence, hub_cache, native_cache, run_suffix
-from mcq import squad_scores
+from mcq import normalize, squad_scores
 
 PASSAGE = (
     'Three companies bid for the Larkspur rail contract in 2019. Mertens Group, based in Antwerp, offered to build '
@@ -48,6 +49,12 @@ QUESTIONS = [
 CUE = 'Answer with only the exact short span from the passage, nothing else.'
 
 
+def recall(answer, gold):
+    """Share of the gold answer's tokens found in the answer."""
+    have, want = normalize(answer).split(), normalize(gold).split()
+    return sum(w in have for w in want) / len(want)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -72,8 +79,8 @@ def main():
             suffix = tokenizer(f'\n\nQuestion: {question}\n{CUE}\nAnswer:', add_special_tokens=False).input_ids
             answers = [first_sentence(tokenizer.decode(run_suffix(model, cache, suffix, True)))
                        for cache in (native, translated)]
-            scores['native'].append(squad_scores(answers[0], [gold])[1])
-            scores['hub'].append(squad_scores(answers[1], [gold])[1])
+            scores['native'].append(recall(answers[0], gold))
+            scores['hub'].append(recall(answers[1], gold))
             scores['agreement'].append(squad_scores(answers[1], [answers[0]])[1])
             rows.append({'source': source, 'target': target, 'question': question, 'gold': gold,
                          'native': answers[0], 'hub': answers[1]})
