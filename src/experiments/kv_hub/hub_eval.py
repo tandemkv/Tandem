@@ -102,7 +102,7 @@ def hub_cache(pair, hub, source, target, prefix, zero_memory=False, gains=None, 
     picks = [states[i][0] for i in hub.picks(pair.models[source].config.num_hidden_layers)]
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
     last = latest_source(s_off, t_off)
-    features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
+    features = alignment(s_off, t_off, last, model.device, hub.shape['cross']) if hub.align is not None else None
     x = None if target in hub.direct_u else hub(source, target, picks, embeddings, last, zero_memory, features, tile=tile)
     n = native_count(t_off, sink, lead)
     native = pair.states(target, t_ids[:n]) if n else None

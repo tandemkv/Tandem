@@ -93,10 +93,10 @@ def gather(states, index, mask):
 
 class Hub(nn.Module):
     def __init__(self, configs, encoder_blocks=2, decoder_blocks=4, align=False, width=WIDTH, sampled=SAMPLED,
-                 slots=SLOTS, latent=LATENT, layered=(), direct=None):
+                 slots=SLOTS, latent=LATENT, layered=(), direct=None, cross=WINDOW, factorized=False):
         super().__init__()
         self.shape = {'width': width, 'sampled': sampled, 'slots': slots, 'latent': latent,  # Saved with the weights.
-                      'layered': list(layered), 'direct': dict(direct or {})}
+                      'layered': list(layered), 'direct': dict(direct or {}), 'cross': cross, 'factorized': factorized}
         self.slots = slots
         self.align = nn.Linear(2, 8) if align else None  # Character overlap and offset -> cross-attention bias.
         self.names = list(configs)
@@ -107,8 +107,12 @@ class Hub(nn.Module):
                                      for _ in range(encoder_blocks))
         self.seed = nn.ModuleDict({m: nn.Sequential(nn.RMSNorm(c['hidden']), nn.Linear(c['hidden'], width)) for m, c in configs.items()})
         self.latent = nn.Parameter(torch.randn(latent, width) * 0.02)
-        self.decoder = nn.ModuleList(nn.ModuleList((Attention(WINDOW * latent, width), Attention(WINDOW * slots, width),
-                                                    SwiGLU(width))) for _ in range(decoder_blocks))
+        # Each decoder block: self-attention over the last WINDOW target tokens, cross-attention to the last `cross`
+        # source tokens, and an MLP. Factorized self-attention is cheaper at many slots: each slot attends to the
+        # same slot of the last WINDOW tokens, then the slots of one token attend to each other.
+        own = ((Attention(WINDOW, width), Attention(latent, width)) if factorized else (Attention(WINDOW * latent, width),))
+        self.decoder = nn.ModuleList(nn.ModuleList((*own, Attention(cross * slots, width), SwiGLU(width)))
+                                     for _ in range(decoder_blocks))
         self.norm = nn.RMSNorm(width)
         self.mix = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], latent)) for m, c in configs.items()})
         self.film = nn.ParameterDict({m: nn.Parameter(torch.zeros(c['layers'], 2, width)) for m, c in configs.items()})
@@ -219,13 +223,21 @@ class Hub(nn.Module):
         """Per-layer residual inputs for target embeddings e, reading the source memory through last."""
         y = self.seed[target](e)[:, None] + self.latent  # [N, latent, d]
         own, own_mask = local_index(torch.arange(len(y), device=y.device), WINDOW, y.device)
-        cross, cross_mask = local_index(last, WINDOW, y.device)
+        cross, cross_mask = local_index(last, self.shape['cross'], y.device)
         extra = None
         if self.align is not None and features is not None:  # [N, W, 2] -> [N, H, W * slots]
             extra = self.align(features.to(y.dtype)).permute(0, 2, 1).repeat_interleave(self.slots, -1)
-        for self_attention, cross_attention, mlp in self.decoder:
-            keys, keep = gather(y, own, own_mask)
-            y = self_attention(y, keys, keep)
+        n, slots, width = y.shape
+        for *self_attention, cross_attention, mlp in self.decoder:
+            if len(self_attention) == 2:  # Factorized: per slot across tokens, then across slots within a token.
+                across, within = self_attention
+                keys = y[own].permute(0, 2, 1, 3).reshape(n * slots, WINDOW, width)
+                keep = own_mask[:, None].expand(n, slots, WINDOW).reshape(n * slots, WINDOW)
+                y = across(y.reshape(n * slots, 1, width), keys, keep).view(n, slots, width)
+                y = within(y, y, torch.ones(n, slots, dtype=torch.bool, device=y.device))
+            else:
+                keys, keep = gather(y, own, own_mask)
+                y = self_attention[0](y, keys, keep)
             keys, keep = gather(memory, cross, cross_mask)
             y = mlp(cross_attention(y, keys, keep, extra))
         if slots_only:  # The normalized decoder slots [N, latent, d], before the per-model mix and projection.
@@ -242,12 +254,12 @@ def latest_source(source_offsets, target_offsets):
     return [bisect.bisect_left(starts, end) - 1 if end > start else -1 for start, end in target_offsets]
 
 
-def alignment(source_offsets, target_offsets, last, device):
+def alignment(source_offsets, target_offsets, last, device, window=WINDOW):
     """[N, W, 2] per target token and window source token: character overlap share and centre offset / 16."""
-    out = torch.zeros(len(target_offsets), WINDOW, 2)
+    out = torch.zeros(len(target_offsets), window, 2)
     for t, ((ts, te), end) in enumerate(zip(target_offsets, last)):
-        for w in range(WINDOW):
-            i = end - (WINDOW - 1 - w)
+        for w in range(window):
+            i = end - (window - 1 - w)
             if end < 0 or i < 0:
                 continue
             ss, se = source_offsets[i]
@@ -343,7 +355,7 @@ def stage1_loss(pair, hub, source, target, text, limit, zero_memory=False, dropo
     model = pair.models[target]
     embeddings = target_states[0][0]
     last = latest_source(s_off, t_off)
-    features = alignment(s_off, t_off, last, embeddings.device) if hub.align is not None else None
+    features = alignment(s_off, t_off, last, embeddings.device, hub.shape['cross']) if hub.align is not None else None
     predicted = hub(source, target, states, embeddings, last, zero_memory, features, dropout)
     keep = torch.tensor([o[1] > o[0] for o in t_off], device=embeddings.device)  # Skip BOS: it stays native.
     keep[:sink] = False  # And any native sink tokens.
@@ -472,7 +484,7 @@ def speed(args):
         suffix = pair.tokenizers[target]('\nQuestion: What is this about?\nAnswer:', add_special_tokens=False).input_ids
         states = pair.states(source, s_ids)
         picks = [states[i][0].to(torch.bfloat16) for i in hub.picks(pair.models[source].config.num_hidden_layers)]
-        features = alignment(s_off, t_off, latest_source(s_off, t_off), device) if args.align else None
+        features = alignment(s_off, t_off, latest_source(s_off, t_off), device, args.cross) if args.align else None
         lead = max(args.sink, round(args.lead * len(t_ids)), 1 if t_off[0] == (0, 0) else 0)
         last = latest_source(s_off, t_off)
         embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=device))
@@ -500,7 +512,7 @@ def speed(args):
 
 def shape(args):
     return {'width': args.width, 'sampled': args.sampled, 'slots': args.slots, 'latent': args.latent,
-            'layered': args.layered}
+            'layered': args.layered, 'cross': args.cross, 'factorized': args.factorized}
 
 
 def main():
@@ -514,6 +526,8 @@ def main():
     parser.add_argument('--sampled', type=int, default=SAMPLED, help='Source depths read')
     parser.add_argument('--slots', type=int, default=SLOTS, help='Memory slots per source token')
     parser.add_argument('--latent', type=int, default=LATENT, help='Decoder slots per target token')
+    parser.add_argument('--cross', type=int, default=WINDOW, help='Source tokens each target token cross-attends to')
+    parser.add_argument('--factorized', action='store_true', help='Decoder self-attention per slot, then across slots')
     parser.add_argument('--sink', type=int, default=0, help='Leading target tokens kept native (BOS always is)')
     parser.add_argument('--lead', type=float, default=0.0, help='speed: share of the passage kept native')
     parser.add_argument('--attention', type=float, default=0.0, help='Weight of the attention-output error (0: K/V only)')

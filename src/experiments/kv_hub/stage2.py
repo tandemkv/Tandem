@@ -99,7 +99,7 @@ def trainable_cache(pair, hub, gains, source, target, prefix, sink=0, lead=0.0):
     picks = [states[i][0] for i in hub.picks(pair.models[source].config.num_hidden_layers)]
     embeddings = model.model.embed_tokens(torch.tensor(t_ids, device=model.device))
     last = latest_source(s_off, t_off)
-    features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
+    features = alignment(s_off, t_off, last, model.device, hub.shape['cross']) if hub.align is not None else None
     x = hub(source, target, picks, embeddings, last, features=features)
     n = native_count(t_off, sink, lead)
     native = pair.states(target, t_ids[:n]) if n else None
@@ -201,7 +201,7 @@ def calibrate(pair, hub, gains, stream, count):
             states, native = pair.states(source, s_ids), pair.states(target, t_ids)
             picks = [states[i][0] for i in hub.picks(pair.models[source].config.num_hidden_layers)]
             last = latest_source(s_off, t_off)
-            features = alignment(s_off, t_off, last, model.device) if hub.align is not None else None
+            features = alignment(s_off, t_off, last, model.device, hub.shape['cross']) if hub.align is not None else None
             x = hub(source, target, picks, native[0][0], last, features=features)
             keep = torch.tensor([o[1] > o[0] for o in t_off], device=model.device)
             for layer in range(model.config.num_hidden_layers):
