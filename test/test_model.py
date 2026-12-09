@@ -54,6 +54,19 @@ class ModelCacheTests(unittest.TestCase):
             self.assertTrue(torch.equal(actual.values, original.values))
 
 
+    def test_generation_records_timing_and_token_counts(self):
+        model = self.model
+        self.assertIsNone(model.last_metrics)
+        model.run('Hello', max_new_tokens=3)
+        cache = model.get_kv_cache()
+        model.run_tokens([21, 22], kv_cache=cache, max_new_tokens=4)
+        metrics = model.last_metrics
+        self.assertEqual((metrics['prompt_tokens'], metrics['cached_tokens'], metrics['output_tokens']),
+                         (2, cache.get_seq_length(), 4))
+        self.assertLessEqual(metrics['started'], metrics['first_token'])
+        self.assertLessEqual(metrics['first_token'], metrics['finished'])
+
+
     def test_failed_generation_preserves_input_and_previous_result(self):
         model = self.model
         model.run('Hello', max_new_tokens=2)

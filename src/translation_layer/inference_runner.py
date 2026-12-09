@@ -1,4 +1,5 @@
 """Route between caller-supplied models with explicit cache handoff."""
+import time
 from collections.abc import Mapping
 from typing import Literal
 
@@ -53,6 +54,7 @@ class InferenceRunner:
         self.task_models = dict(task_models) if task_models is not None else None
         self.mode = mode
         self.complexity_threshold = complexity_threshold
+        self.last_metrics = None
 
 
     def _validate_model(self, choice):
@@ -76,7 +78,10 @@ class InferenceRunner:
         source IDs represented by the cache, including any framing/generated IDs.
         uncached_suffix allows routing on the user message while executing
         separately framed text. With a cache it requires is_suffix=True.
+        Timings for a successful call are left in last_metrics.
         """
+        arrived = time.perf_counter()
+        self.last_metrics = None
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be nonempty text")
         if not isinstance(conversation_text, str) or not conversation_text.strip():
@@ -92,6 +97,7 @@ class InferenceRunner:
             classifier_model=self.classifier_model, model_a="model_a", model_b="model_b",
         )
         self._validate_model(choice)
+        routed = time.perf_counter()
         if (kv_cache is not None
                 and getattr(kv_cache, "tandem_model_name", None) not in
                 (None, self.model_names[current_model])):
@@ -107,21 +113,31 @@ class InferenceRunner:
                 raise ValueError("cached_token_ids must match the source cache length")
         model = self._models[choice]
         translated_cache = None
+        translate_ms = 0.0
         if translating:
+            translation_started = time.perf_counter()
             translated_cache, target_tokens = self._translate_cache(
                 kv_cache, self.model_names[current_model], model, conversation_text=conversation_text,
                 cached_token_ids=cached_token_ids, prefix_boundary=prefix_boundary,
             )
+            translate_ms = (time.perf_counter() - translation_started) * 1000
         if translated_cache is not None:
+            path = "translated cache"
             answer = model.run_tokens(target_tokens, kv_cache=translated_cache,
                                       max_new_tokens=max_new_tokens)
         elif translating:
             # No map for this direction: process the whole conversation natively (FR-06).
+            path = "native rerun"
             answer = model.run(conversation_text, max_new_tokens=max_new_tokens)
         else:
+            path = "native" if kv_cache is None else "cache reuse"
             answer = model.run(prompt if uncached_suffix is None else uncached_suffix,
                                kv_cache=kv_cache, is_suffix=is_suffix,
                                max_new_tokens=max_new_tokens)
+        self.last_metrics = _request_metrics(
+            arrived, routed, translate_ms, getattr(model, "last_metrics", None),
+            model=self.model_names[choice], path=path,
+        )
         return answer, model.get_kv_cache()
 
 
@@ -146,3 +162,32 @@ class InferenceRunner:
             )
         except UnsupportedTranslationError:
             return None, None
+
+
+def _request_metrics(arrived, routed, translate_ms, generation, *, model, path):
+    """Summarise one request; TTFT runs from arrival, so it includes routing and translation.
+
+    generation holds the answer model's perf_counter timestamps and token
+    counts. Models that report none still get routing and total times.
+    """
+    finished = time.perf_counter()
+    metrics = {
+        "model": model, "path": path,
+        "route_ms": (routed - arrived) * 1000, "translate_ms": translate_ms,
+        "total_ms": (finished - arrived) * 1000,
+        "ttft_ms": None, "output_ms": None, "prompt_tokens": None, "cached_tokens": None,
+        "output_tokens": None, "tokens_per_s": None, "decode_tokens_per_s": None,
+    }
+    if not isinstance(generation, dict) or generation.get("first_token") is None:
+        return metrics
+    output_s = generation["finished"] - generation["first_token"]
+    count = generation["output_tokens"]
+    metrics.update(
+        ttft_ms=(generation["first_token"] - arrived) * 1000,
+        output_ms=output_s * 1000,
+        prompt_tokens=generation["prompt_tokens"], cached_tokens=generation["cached_tokens"],
+        output_tokens=count,
+        tokens_per_s=count / (finished - arrived),
+        decode_tokens_per_s=count / output_s if output_s > 0 else None,
+    )
+    return metrics

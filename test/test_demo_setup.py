@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from src.demo.__main__ import summarize
 from src.demo.demo_setup import TASK_MODELS, build_demo_runner
 
 
@@ -22,3 +23,10 @@ class DemoSetupTests(unittest.TestCase):
         self.assertEqual(runner.mode, 'complexity')
         self.assertEqual(runner.complexity_threshold, 0.7)
         classifier_class.assert_called_once_with()
+
+
+class DemoMetricsTests(unittest.TestCase):
+    def test_summary_reports_request_rate_and_ttft_percentiles(self):
+        runs = [{'ttft_ms': float(ms)} for ms in range(100, 2100, 100)] + [{'ttft_ms': None}]
+        self.assertEqual(summarize(runs, 10.5),
+                         '21 requests in 10.50 s (2.00 req/s) | median TTFT 1050 ms | p95 TTFT 1900 ms')

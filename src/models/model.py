@@ -1,5 +1,6 @@
 """Greedy Instruct inference with explicit, copy-on-input cache handoff."""
 import copy
+import time
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
@@ -15,6 +16,7 @@ class Model:
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, revision=revision)
         self.cache = None
         self.generated_tokens = []
+        self.last_metrics = None
         self._initial_cache = kv_cache
 
     def _validate_cache(self, cache):
@@ -71,18 +73,26 @@ class Model:
         past = 0 if kv_cache is None else kv_cache.get_seq_length()
         if past + len(tokens) + max_new_tokens > self.model.config.max_position_embeddings:
             raise ValueError("prompt and generation exceed the model context window")
+        started = time.perf_counter()
         cache = copy.deepcopy(kv_cache)
         output = self._forward(tokens, cache)
+        first_token = None
         eos = self.model.generation_config.eos_token_id
         eos = {eos} if isinstance(eos, int) else set(eos or [])
         generated = []
         for _ in range(max_new_tokens):
             token = int(output.logits[0, -1].argmax())
+            first_token = first_token or time.perf_counter()
             generated.append(token)
             # Include even the final token (including EOS) in the returned cache.
             output = self._forward([token], output.past_key_values)
             if token in eos:
                 break
+        # perf_counter timestamps; int() above waits for the device, so they bound real work.
+        self.last_metrics = {
+            "started": started, "first_token": first_token, "finished": time.perf_counter(),
+            "prompt_tokens": len(tokens), "cached_tokens": past, "output_tokens": len(generated),
+        }
         self.cache = output.past_key_values
         self.cache.tandem_model_name = self.model_name
         self.cache.tandem_model_revision = (
