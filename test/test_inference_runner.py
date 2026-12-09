@@ -47,6 +47,29 @@ class RunnerTests(unittest.TestCase):
         self.classifier.assert_called_with('suffix')
         self.mapper.assert_not_called()
 
+    def test_request_metrics_count_routing_in_ttft(self):
+        self.model_b.last_metrics = {'started': 10.0, 'first_token': 10.5, 'finished': 11.5,
+                                     'prompt_tokens': 7, 'cached_tokens': 0, 'output_tokens': 4}
+        with patch('src.translation_layer.inference_runner.time.perf_counter',
+                   side_effect=[9.5, 9.75, 12.0]):
+            self.runner.receive_prompt('hello', conversation_text='hello', current_model='model_a')
+        metrics = self.runner.last_metrics
+        self.assertEqual((metrics['model'], metrics['path']), ('custom/answer-b', 'native'))
+        self.assertEqual((metrics['route_ms'], metrics['translate_ms']), (250.0, 0.0))
+        self.assertEqual((metrics['ttft_ms'], metrics['output_ms'], metrics['total_ms']),
+                         (1000.0, 1000.0, 2500.0))
+        self.assertEqual((metrics['tokens_per_s'], metrics['decode_tokens_per_s']), (1.6, 4.0))
+        # Models that report no timings still get routing and total times.
+        self.model_b.last_metrics = None
+        self.runner.receive_prompt('hello', conversation_text='hello', current_model='model_a')
+        self.assertIsNone(self.runner.last_metrics['ttft_ms'])
+        self.assertGreaterEqual(self.runner.last_metrics['total_ms'], 0)
+        self.classifier.side_effect = ValueError('bad')
+        self.model_a.run.side_effect = RuntimeError('failed')
+        with self.assertRaises(RuntimeError), self.assertLogs(level='WARNING'):
+            self.runner.receive_prompt('hello', conversation_text='hello', current_model='model_a')
+        self.assertIsNone(self.runner.last_metrics)
+
     def test_task_routing_and_custom_labels(self):
         self.classifier.return_value = {'task': 'Code Generation'}
         self.runner.receive_prompt('code', conversation_text='code', current_model='model_b')

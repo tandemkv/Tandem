@@ -15,7 +15,13 @@ both answer models and the cache mapper's checkpoint. With the files cached, set
 rehearse offline.
 
 At `You>`, enter a prompt and press Return. The demo prints the task, model,
-and answer, then waits for another prompt. Type `/quit` or press Ctrl-D to exit.
+answer and a metrics line, then waits for another prompt. The metrics line gives
+the execution path (native, cache reuse, translated cache or native rerun),
+routing and translation time, time to first token (TTFT, measured from request
+arrival), output time after the first token, token counts and tokens per
+second. Batch mode ends with requests per second and median/p95 TTFT. The first
+turn on each model includes warm-up, so run a few untimed prompts before
+comparing numbers. Type `/quit` or press Ctrl-D to exit.
 Try these prompts in sequence to exercise same-model context reuse:
 
 - Write a one-line Python function that squares a number. Return only the code.
