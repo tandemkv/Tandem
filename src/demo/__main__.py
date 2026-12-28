@@ -1,11 +1,17 @@
 """Chat interactively or route independent prompts in batch mode."""
-import argparse
 
+import argparse
+from collections.abc import Iterator
+
+from src.routing.interfaces import ClassificationResult
 from src.translation_layer.conversation_manager import ConversationManager
+
 from .demo_setup import build_demo_classifier, build_demo_runner
 
+DEMO_MAX_NEW_TOKENS = 128
 
-def interactive_prompts():
+
+def interactive_prompts() -> Iterator[str]:
     print("Enter a prompt, or type /quit to end the session.")
     while True:
         try:
@@ -19,7 +25,7 @@ def interactive_prompts():
             yield prompt
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompts", nargs="*", help="prompts to run in batch mode")
     args = parser.parse_args()
@@ -29,7 +35,7 @@ def main():
     try:
         classifier = build_demo_classifier()
 
-        def show_task(prompt):
+        def show_task(prompt: str) -> ClassificationResult:
             result = classifier(prompt)
             print(f"Task: {result['task']}")
             return result
@@ -42,7 +48,7 @@ def main():
         conversation = ConversationManager(runner)
         for prompt in interactive_prompts():
             try:
-                answer = conversation.send(prompt, max_new_tokens=128)
+                answer = conversation.send(prompt, max_new_tokens=DEMO_MAX_NEW_TOKENS)
             except ValueError as error:
                 print(f"Could not complete turn: {error}")
                 continue
@@ -53,7 +59,7 @@ def main():
         print(f"\nPrompt: {prompt}")
         # A fresh conversation per prompt frames it as a ChatML turn.
         conversation = ConversationManager(runner)
-        answer = conversation.send(prompt, max_new_tokens=128)
+        answer = conversation.send(prompt, max_new_tokens=DEMO_MAX_NEW_TOKENS)
         print(f"Model: {runner.model_names[conversation.current_model]}\nAnswer: {answer}")
 
 

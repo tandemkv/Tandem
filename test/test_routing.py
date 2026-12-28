@@ -1,41 +1,57 @@
 """Offline routing tests: no model downloads or ML dependencies."""
-from pathlib import Path
+
 import subprocess
 import sys
 import unittest
+from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 from src.routing import router
 
 
 class RoutingTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.classifier = Mock()
         self.task_models = {'code': 'model_a', 'rewrite': 'model_b'}
 
-    def route(self, prompt, mode='task', **kwargs):
-        return router.route(prompt, mode, classifier_model=self.classifier,
-                            task_models=self.task_models, **kwargs)
+    def route(self, prompt: Any, mode: str = 'task', **kwargs: Any) -> str:
+        return router.route(
+            prompt, mode, classifier_model=self.classifier, task_models=self.task_models, **kwargs
+        )
 
-    def test_task_and_complexity_can_disagree(self):
+    def test_task_and_complexity_can_disagree(self) -> None:
         self.classifier.return_value = {'task': 'code', 'complexity': 0.2}
         self.assertEqual(self.route('Print hello'), 'model_a')
         self.assertEqual(self.route('Print hello', mode='complexity'), 'model_b')
 
-    def test_complex_rewrite_and_threshold_boundary(self):
+    def test_default_threshold_includes_the_midpoint(self) -> None:
+        for score, expected in [(0.499, "model_b"), (0.5, "model_a")]:
+            self.classifier.return_value = {"complexity": score}
+            self.assertEqual(self.route("Hello", mode="complexity"), expected)
+
+    def test_complex_rewrite_and_threshold_boundary(self) -> None:
         self.classifier.return_value = {'task': 'rewrite', 'complexity': 0.7}
         self.assertEqual(self.route('Rewrite'), 'model_b')
         self.assertEqual(self.route('Rewrite', mode='complexity', threshold=0.7), 'model_a')
         self.assertEqual(self.route('Rewrite', mode='complexity', threshold=0.71), 'model_b')
 
-    def test_classifier_defines_its_own_score_scale_and_aliases(self):
+    def test_classifier_defines_its_own_score_scale_and_aliases(self) -> None:
         self.classifier.return_value = {'complexity': 70.0}
         for threshold, expected in [(70, 'large'), (71, 'small')]:
-            self.assertEqual(router.route('Hello', mode='complexity', threshold=threshold,
-                                          classifier_model=self.classifier,
-                                          model_a='large', model_b='small'), expected)
+            self.assertEqual(
+                router.route(
+                    'Hello',
+                    mode='complexity',
+                    threshold=threshold,
+                    classifier_model=self.classifier,
+                    model_a='large',
+                    model_b='small',
+                ),
+                expected,
+            )
 
-    def test_classifier_failure_falls_back_but_analyze_raises(self):
+    def test_classifier_failure_falls_back_but_analyze_raises(self) -> None:
         self.classifier.side_effect = RuntimeError('inference failed')
         for mode in ('task', 'complexity'):
             with self.subTest(mode=mode), self.assertLogs(level='WARNING') as logs:
@@ -45,16 +61,16 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'inference failed'):
             router.analyze('Hello', classifier_model=self.classifier)
 
-    def test_missing_dependencies_or_policy_fail_before_inference(self):
+    def test_missing_dependencies_or_policy_fail_before_inference(self) -> None:
         with self.assertRaises(TypeError):
-            router.route('Hello')
+            router.route('Hello')  # type: ignore[call-arg]
         with self.assertRaises(TypeError):
-            router.route('Hello', mode='complexity', classifier_model=None)
+            router.route('Hello', mode='complexity', classifier_model=None)  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, 'task_models is required'):
             router.route('Hello', classifier_model=self.classifier)
         self.classifier.assert_not_called()
 
-    def test_invalid_inputs_do_not_call_classifier(self):
+    def test_invalid_inputs_do_not_call_classifier(self) -> None:
         for prompt in [None, 123, '', ' \n']:
             for mode in ('task', 'complexity'):
                 with self.assertRaises(ValueError):
@@ -66,12 +82,12 @@ class RoutingTests(unittest.TestCase):
                 self.route('Hi', 'complexity', threshold=threshold)
         self.classifier.assert_not_called()
 
-    def test_analyze_exposes_classifier_result(self):
+    def test_analyze_exposes_classifier_result(self) -> None:
         expected = {'task': 'rewrite', 'complexity': 0.1, 'task_confidence': 0.9}
         self.classifier.return_value = expected
         self.assertEqual(router.analyze('Hello', classifier_model=self.classifier), expected)
 
-    def test_core_works_without_site_packages_or_optional_adapters(self):
+    def test_core_works_without_site_packages_or_optional_adapters(self) -> None:
         # -S removes site-packages, including torch/transformers. Run in a fresh
         # interpreter so earlier tests cannot hide an accidental optional import.
         code = '''
@@ -101,9 +117,12 @@ assert cache.tandem_model_name == 'b'
 import sys
 assert not any(name.startswith(('src.adapters.', 'src.models.model')) for name in sys.modules)
 '''
-        result = subprocess.run([sys.executable, '-S', '-c', code],
-                                cwd=Path(__file__).resolve().parents[1],
-                                capture_output=True, text=True)
+        result = subprocess.run(
+            [sys.executable, '-S', '-c', code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

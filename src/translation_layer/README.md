@@ -71,8 +71,7 @@ cache: the exact target token IDs represented by that cache. `Model.run_tokens`
 appends the uncached and generated IDs to this metadata. Without exact prefix
 IDs, the manager rejects the result and retains its previous state.
 
-Run from the repository root using the experiment environment (`torch` and
-`transformers`; the local regression suite was checked with Transformers 5.20.1).
+Run from the repository root with `uv run --locked --no-dev --group models python`.
 Constructing the supplied models may download weights. Calls return
 `(answer, cache)`; history is reused only when explicitly supplied. The provided
 `Model` uses greedy generation, batch size one, and defaults to CPU float32.
@@ -202,8 +201,8 @@ Switching models without a cache already works. The runner is intended for
 sequential local calls, not concurrent requests.
 
 ```sh
-src/venv/bin/python -m unittest discover -s test -p 'test_*.py' -v
-TANDEM_REAL_MODEL_TEST=1 src/venv/bin/python -m unittest discover -s test -p test_model.py -v
+uv run --locked python -m unittest discover -s test -p 'test_*.py' -v
+TANDEM_REAL_MODEL_TEST=1 uv run --locked python -m unittest discover -s test -p test_model.py -v
 ```
 
 The default model tests use a tiny randomly initialized Qwen architecture with

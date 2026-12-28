@@ -1,4 +1,5 @@
 """Classifier contracts; implementations need not inherit from these types."""
+
 from typing import Protocol, TypedDict
 
 

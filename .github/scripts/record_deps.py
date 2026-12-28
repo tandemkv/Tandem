@@ -16,27 +16,45 @@ the ``.fls`` does not cover, handled here as well:
 Usage:  record_deps.py <source> <manifest.json> [repo_root]
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
 import sys
 
 # Artifacts LaTeX generates for itself; they are outputs, not real inputs.
+Manifest = dict[str, list[str]]
+
 GENERATED_SUFFIXES = {
-    ".aux", ".bbl", ".blg", ".fls", ".log", ".out", ".toc", ".lof", ".lot",
-    ".nav", ".snm", ".vrb", ".fdb_latexmk", ".synctex.gz", ".spl", ".bcf",
+    ".aux",
+    ".bbl",
+    ".blg",
+    ".fls",
+    ".log",
+    ".out",
+    ".toc",
+    ".lof",
+    ".lot",
+    ".nav",
+    ".snm",
+    ".vrb",
+    ".fdb_latexmk",
+    ".synctex.gz",
+    ".spl",
+    ".bcf",
     ".run.xml",
 }
 
 MD_REFERENCE_RE = re.compile(
-    r"""!\[[^\]]*\]\(\s*<?([^)\s>]+)>?[^)]*\)"""   # ![alt](path)
+    r"""!\[[^\]]*\]\(\s*<?([^)\s>]+)>?[^)]*\)"""  # ![alt](path)
     r"""|\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}"""  # raw LaTeX in md
-    r"""|^\s*!include\s+(\S+)""",                   # include extension
+    r"""|^\s*!include\s+(\S+)""",  # include extension
     re.MULTILINE,
 )
 
 
-def repo_relative(path, repo_root):
+def repo_relative(path: str, repo_root: str) -> str | None:
     """Normalise *path* to a repo-relative path, or None if outside the repo."""
     absolute = os.path.normpath(os.path.abspath(path))
     root = os.path.normpath(os.path.abspath(repo_root))
@@ -47,17 +65,17 @@ def repo_relative(path, repo_root):
     return os.path.relpath(absolute, root)
 
 
-def deps_from_fls(fls_path, stem_pdf, repo_root):
+def deps_from_fls(fls_path: str, stem_pdf: str, repo_root: str) -> set[str]:
     """Parse INPUT lines out of an .fls file."""
-    found = set()
+    found: set[str] = set()
     pwd = os.path.dirname(os.path.abspath(fls_path))
     with open(fls_path, "r", errors="replace") as handle:
         for line in handle:
             line = line.rstrip("\n")
             if line.startswith("PWD "):
-                pwd = line[4:].strip()
+                pwd = line.removeprefix("PWD ").strip()
             elif line.startswith("INPUT "):
-                raw = line[6:].strip()
+                raw = line.removeprefix("INPUT ").strip()
                 if not raw:
                     continue
                 resolved = raw if os.path.isabs(raw) else os.path.join(pwd, raw)
@@ -75,9 +93,9 @@ def deps_from_fls(fls_path, stem_pdf, repo_root):
     return found
 
 
-def deps_from_aux(aux_path, repo_root):
+def deps_from_aux(aux_path: str, repo_root: str) -> set[str]:
     """Pull \\bibdata entries (the .bib files) out of an .aux file."""
-    found = set()
+    found: set[str] = set()
     if not os.path.exists(aux_path):
         return found
     aux_dir = os.path.dirname(os.path.abspath(aux_path))
@@ -96,9 +114,9 @@ def deps_from_aux(aux_path, repo_root):
     return found
 
 
-def deps_from_markdown(md_path, repo_root):
+def deps_from_markdown(md_path: str, repo_root: str) -> set[str]:
     """Best-effort scan of a Markdown source for local file references."""
-    found = set()
+    found: set[str] = set()
     md_dir = os.path.dirname(os.path.abspath(md_path))
     with open(md_path, "r", errors="replace") as handle:
         text = handle.read()
@@ -112,7 +130,7 @@ def deps_from_markdown(md_path, repo_root):
     return found
 
 
-def load_manifest(manifest_path):
+def load_manifest(manifest_path: str) -> Manifest:
     if not os.path.exists(manifest_path):
         return {}
     try:
@@ -122,17 +140,16 @@ def load_manifest(manifest_path):
         return {}
 
 
-def save_manifest(manifest, manifest_path):
+def save_manifest(manifest: Manifest, manifest_path: str) -> None:
     with open(manifest_path, "w") as handle:
         json.dump(manifest, handle, indent=2, sort_keys=True)
         handle.write("\n")
 
 
-def prune(manifest_path, repo_root):
+def prune(manifest_path: str, repo_root: str) -> int:
     """Drop manifest entries whose source document no longer exists."""
     manifest = load_manifest(manifest_path)
-    gone = [doc for doc in manifest
-            if not os.path.exists(os.path.join(repo_root, doc))]
+    gone = [doc for doc in manifest if not os.path.exists(os.path.join(repo_root, doc))]
     for doc in gone:
         del manifest[doc]
         print("record_deps: pruned %s" % doc)
@@ -141,20 +158,20 @@ def prune(manifest_path, repo_root):
     return len(gone)
 
 
-def main():
-    if len(sys.argv) >= 3 and sys.argv[1] == "--prune":
-        manifest_path = sys.argv[2]
-        repo_root = sys.argv[3] if len(sys.argv) > 3 else os.getcwd()
-        prune(manifest_path, repo_root)
-        return
-
+def main() -> None:
     if len(sys.argv) < 3:
-        sys.exit("usage: record_deps.py <source> <manifest.json> [repo_root]\n"
-                 "       record_deps.py --prune <manifest.json> [repo_root]")
+        sys.exit(
+            "usage: record_deps.py <source> <manifest.json> [repo_root]\n"
+            "       record_deps.py --prune <manifest.json> [repo_root]"
+        )
 
     source = sys.argv[1]
     manifest_path = sys.argv[2]
     repo_root = sys.argv[3] if len(sys.argv) > 3 else os.getcwd()
+
+    if source == "--prune":
+        prune(manifest_path, repo_root)
+        return
 
     source_rel = repo_relative(source, repo_root)
     if source_rel is None:
@@ -174,12 +191,10 @@ def main():
             # No .fls this time (a failed or skipped build). Keep what we
             # already knew rather than degrading the entry to the source
             # alone, which would silently stop rebuilding its dependents.
-            print("record_deps: no .fls for %s; keeping previous dependencies"
-                  % source_rel)
+            print("record_deps: no .fls for %s; keeping previous dependencies" % source_rel)
             return
         else:
-            print("record_deps: no .fls for %s; recording source only"
-                  % source_rel)
+            print("record_deps: no .fls for %s; recording source only" % source_rel)
         deps |= deps_from_aux(stem + ".aux", repo_root)
 
     manifest[source_rel] = sorted(deps)

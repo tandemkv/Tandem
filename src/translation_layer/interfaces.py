@@ -1,4 +1,5 @@
 """Cache-mapper contract, independent of any inference framework."""
+
 from typing import Any, Protocol
 
 from src.models.interfaces import AnswerModel
@@ -7,16 +8,23 @@ from src.models.interfaces import AnswerModel
 class UnsupportedTranslationError(ValueError):
     """The supplied mapper cannot translate a particular source/target pair."""
 
-    def __init__(self, source_model: str, target_model: str):
+    def __init__(self, source_model: str, target_model: str) -> None:
         self.source_model = source_model
         self.target_model = target_model
         super().__init__(f"cache translation from {source_model!r} to {target_model!r} is unsupported")
 
 
 class KVCacheMapper(Protocol):
-    def __call__(self, *, cache: Any, source_model: str, target_model: AnswerModel,
-                 conversation_text: str, cached_token_ids: list[int],
-                 prefix_boundary: int) -> tuple[Any, list[int]]:
+    def __call__(
+        self,
+        *,
+        cache: Any,
+        source_model: str,
+        target_model: AnswerModel,
+        conversation_text: str,
+        cached_token_ids: list[int],
+        prefix_boundary: int,
+    ) -> tuple[Any, list[int]]:
         """Return a target cache and nonempty, exact uncached target token IDs.
 
         Preserve the source cache. source_model is its checkpoint/provenance

@@ -1,16 +1,13 @@
 # Tandem routing demo
 
-From the repository root, set up the experiment environment and start the interactive session:
+From the repository root, use [uv](../../CONTRIBUTING.md#python-checks) to run the demo with its locked dependencies. Your Hugging Face account needs read access to `tandemkv/paired-kv-qwen-smollm`.
 
 ```sh
-uv venv src/venv
-uv pip install --python src/venv/bin/python torch transformers==5.20.1 huggingface-hub safetensors sentencepiece protobuf
-src/venv/bin/hf auth login   # needs read access to tandemkv/paired-kv-qwen-smollm
-src/venv/bin/python -m src.demo
+uv run --locked --no-dev --group demo hf auth login
+uv run --locked --no-dev --group demo python -m src.demo
 ```
 
-Reuse an existing experiment environment by skipping the environment creation
-step. Run once with internet access to cache the classifier, tokenizer files,
+Run once with internet access to cache the classifier, tokenizer files,
 both answer models and the cache mapper's checkpoint. With the files cached, set `HF_HUB_OFFLINE=1` to
 rehearse offline.
 

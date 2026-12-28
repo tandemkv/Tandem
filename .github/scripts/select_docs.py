@@ -14,6 +14,8 @@ Usage:  select_docs.py --changed <files> --deleted <files> [--manifest P] [--roo
 Prints one source path per line on stdout; diagnostics go to stderr.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -30,32 +32,22 @@ IGNORED_PREFIXES = ("pdfs/", "docs/SRS-Meyer/", ".github/")
 # document source changed: the package list decides which LaTeX packages are
 # available, and the Makefile decides how each document is compiled.  These
 # override IGNORED_PREFIXES above.
-TOOLCHAIN_PATHS = ("Makefile", ".github/workflows/latex-pages.yml",
-                   ".github/scripts/")
+TOOLCHAIN_PATHS = ("Makefile", ".github/workflows/latex-pages.yml", ".github/scripts/")
 
 
-def is_document(rel_path):
+def is_document(rel_path: str) -> bool:
     """True if this path is a document this pipeline compiles."""
-    base = os.path.basename(rel_path)
-    if not rel_path.startswith("docs/"):
-        return False
-    if not rel_path.endswith(DOC_SUFFIXES):
-        return False
-    if base in IGNORED_BASENAMES or base.startswith("Expectations"):
-        return False
-    if rel_path.startswith("docs/SRS-Meyer/"):
-        return False
-    return True
+    return rel_path.startswith("docs/") and rel_path.endswith(DOC_SUFFIXES) and not is_ignorable(rel_path)
 
 
-def is_ignorable(rel_path):
+def is_ignorable(rel_path: str) -> bool:
     base = os.path.basename(rel_path)
     if base in IGNORED_BASENAMES or base.startswith("Expectations"):
         return True
     return any(rel_path.startswith(p) for p in IGNORED_PREFIXES)
 
 
-def discover_documents(root):
+def discover_documents(root: str) -> set[str]:
     """All buildable documents, preferring Foo.md over Foo.tex on a collision.
 
     This mirrors the Makefile, which lists the Markdown rule first so Markdown
@@ -70,13 +62,12 @@ def discover_documents(root):
             if not is_document(rel):
                 continue
             stem, ext = os.path.splitext(rel)
-            # .md beats .tex for the same target
             if stem not in by_stem or ext == ".md":
                 by_stem[stem] = rel
     return set(by_stem.values())
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--changed", nargs="*", default=[])
     parser.add_argument("--deleted", nargs="*", default=[])
@@ -87,7 +78,7 @@ def main():
     root = os.path.abspath(args.root)
     documents = discover_documents(root)
 
-    manifest = {}
+    manifest: dict[str, list[str]] = {}
     if os.path.exists(args.manifest):
         try:
             with open(args.manifest) as handle:
@@ -96,12 +87,12 @@ def main():
             print("select_docs: unreadable manifest (%s)" % exc, file=sys.stderr)
 
     # Reverse the manifest: dependency -> documents that read it.
-    dependents = {}
+    dependents: dict[str, set[str]] = {}
     for document, deps in manifest.items():
         for dep in deps:
             dependents.setdefault(dep, set()).add(document)
 
-    build = set()
+    build: set[str] = set()
     full_rebuild_reason = None
 
     if not manifest:
@@ -112,8 +103,7 @@ def main():
     unrecorded = documents - set(manifest)
     if unrecorded:
         build |= unrecorded
-        print("select_docs: %d document(s) have no recorded dependencies"
-              % len(unrecorded), file=sys.stderr)
+        print("select_docs: %d document(s) have no recorded dependencies" % len(unrecorded), file=sys.stderr)
 
     for path in list(args.changed) + list(args.deleted):
         if not path:
@@ -131,8 +121,7 @@ def main():
         if readers:
             hits = readers & documents
             build |= hits
-            print("select_docs: %s is read by %d document(s)" % (path, len(hits)),
-                  file=sys.stderr)
+            print("select_docs: %s is read by %d document(s)" % (path, len(hits)), file=sys.stderr)
             continue
         if is_document(path):
             # A document that was deleted; nothing to build for it.
@@ -143,7 +132,6 @@ def main():
         print("select_docs: full rebuild (%s)" % full_rebuild_reason, file=sys.stderr)
         build = set(documents)
 
-    # Never try to build something that no longer exists.
     build = {p for p in build if os.path.exists(os.path.join(root, p))}
 
     for path in sorted(build):

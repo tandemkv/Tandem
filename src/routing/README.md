@@ -55,8 +55,8 @@ these dependencies.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s test -p 'test_routing.py' -v
-src/venv/bin/python -m unittest discover -s test -p 'test_classifier.py' -v
+uv run --locked --no-dev python -m unittest discover -s test -p 'test_routing.py' -v
+uv run --locked python -m unittest discover -s test -p 'test_classifier.py' -v
 ```
 
 Routing tests use fake predictions and check that the core works with Python

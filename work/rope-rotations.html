@@ -1,0 +1,76 @@
+<section id="rope-rotations">
+  <style>
+    #rope-rotations { max-width: 440px; display: grid; gap: calc(var(--font-size-base, 14px) * .6); }
+    #rope-rotations svg { display: block; width: 100%; max-width: 260px; margin-inline: auto; }
+    #rope-rotations .key { color: var(--viz-series-1, var(--blue)); }
+    #rope-rotations .query { color: var(--viz-series-2, var(--orange)); }
+    #rope-rotations .legend { display: flex; justify-content: center; gap: 1.25em; flex-wrap: wrap; }
+    #rope-rotations .swatch { display: inline-block; width: 1em; height: .28em; vertical-align: .2em; background: currentColor; }
+    #rope-rotations .query.swatch { border-radius: 1em; }
+    #rope-rotations .gap { text-align: center; }
+    #rope-rotations label { display: block; }
+    #rope-rotations input { width: 100%; }
+  </style>
+  <h3>RoPE for one pair of dimensions</h3>
+  <svg viewBox="0 0 260 196" role="img" aria-label="Two vectors rotate together around a circle. The arc between them remains 45 degrees.">
+    <circle cx="130" cy="98" r="86" fill="none" stroke="var(--border)"/>
+    <path d="M44 98H216 M130 12V184" stroke="var(--border)" fill="none"/>
+    <path data-arc d="M179.36 69.5 A57 57 0 0 0 144.75 42.94" fill="none" stroke="var(--muted-foreground)" stroke-width="2"/>
+    <g class="key" data-hand="key" transform="rotate(-30 130 98)">
+      <path d="M130 98H209" stroke="currentColor" stroke-width="4"/>
+      <path d="M213 98L202 92V104Z" fill="currentColor"/>
+    </g>
+    <g class="query" data-hand="query" transform="rotate(-75 130 98)">
+      <path d="M130 98H207" stroke="currentColor" stroke-width="4" stroke-dasharray="7 4"/>
+      <path d="M213 98L202 92V104Z" fill="currentColor"/>
+    </g>
+    <circle cx="130" cy="98" r="4" fill="var(--foreground)"/>
+  </svg>
+  <div class="legend" aria-live="polite">
+    <span><span class="key swatch" aria-hidden="true"></span> Key at <strong data-position="key">2</strong></span>
+    <span><span class="query swatch" aria-hidden="true"></span> Query at <strong data-position="query">5</strong></span>
+  </div>
+  <p class="gap">3 tokens apart · 45° between vectors</p>
+  <label for="rope-position-shift">Shift both positions <output for="rope-position-shift">0</output> tokens</label>
+  <input id="rope-position-shift" class="form-range" type="range" min="0" max="8" value="0">
+</section>
+<script>
+  (() => {
+    const root = document.getElementById('rope-rotations');
+    const slider = root.querySelector('input');
+    const output = root.querySelector('output');
+    const arc = root.querySelector('[data-arc]');
+    const hands = ['key', 'query'].map((name) => ({
+      vector: root.querySelector(`[data-hand="${name}"]`),
+      position: root.querySelector(`[data-position="${name}"]`)
+    }));
+    function point(angle) {
+      const radians = angle * Math.PI / 180;
+      return `${130 + 57 * Math.cos(radians)} ${98 - 57 * Math.sin(radians)}`;
+    }
+    function update() {
+      const shift = Number(slider.value);
+      const key = shift + 2;
+      const query = shift + 5;
+      output.value = shift;
+      for (const [index, position] of [key, query].entries()) {
+        hands[index].position.textContent = position;
+        hands[index].vector.setAttribute('transform', `rotate(${-15 * position} 130 98)`);
+      }
+      arc.setAttribute('d', `M${point(15 * key)} A57 57 0 0 0 ${point(15 * query)}`);
+    }
+    function restore(state) {
+      const shift = state?.modelContent?.shift;
+      if (Number.isInteger(shift) && shift >= 0 && shift <= 8) {
+        slider.value = shift;
+        update();
+      }
+    }
+    slider.addEventListener('input', update);
+    slider.addEventListener('change', () => {
+      window.openai?.setWidgetState?.({ modelContent: { shift: Number(slider.value) } })?.catch(() => {});
+    });
+    window.addEventListener('openai:set_globals', (event) => restore(event.detail?.globals?.widgetState));
+    restore(window.openai?.widgetState);
+  })();
+</script>
