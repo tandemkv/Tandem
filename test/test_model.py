@@ -240,19 +240,35 @@ class RealModelTests(unittest.TestCase):
             task_models={'Chatbot': 'model_b', 'Code Generation': 'model_a'})
         for task, choice in [('Chatbot', 'model_b'), ('Code Generation', 'model_a')]:
             classifier.return_value = {'task': task}
-            answer, cache = runner.receive_prompt('Say hello.', conversation_text='Say hello.', current_model=choice, max_new_tokens=16)
+            prompt = '<|im_start|>user\nSay hello.<|im_end|>\n<|im_start|>assistant\n'
+            answer, cache = runner.receive_prompt(prompt, conversation_text=prompt, current_model=choice, max_new_tokens=16)
             self.assertTrue(answer.strip())
             loaded = runner._models[choice]
             length = cache.get_seq_length()
             suffix = '\n<|im_start|>user\nSay goodbye.<|im_end|>\n<|im_start|>assistant\n'
             with patch.object(router, 'route', return_value=choice):
                 answer, next_cache = runner.receive_prompt(
-                    suffix, conversation_text='Say hello.' + answer + suffix,
+                    suffix, conversation_text=prompt + answer + suffix,
                     current_model=choice, kv_cache=cache, is_suffix=True, max_new_tokens=8)
             self.assertTrue(answer.strip())
             self.assertIs(runner._models[choice], loaded)
             self.assertEqual(cache.get_seq_length(), length)
             self.assertGreater(next_cache.get_seq_length(), length)
+
+    def test_unframed_prompt_preserves_native_eos_and_cache(self):
+        from src.translation_layer.inference_runner import InferenceRunner
+
+        # SmolLM can emit EOS immediately without the Instruct chat template.
+        model = Model(model_name='HuggingFaceTB/SmolLM2-360M-Instruct')
+        runner = InferenceRunner(Mock(model_name='other'), model, Mock(return_value={'task': 'Chatbot'}),
+                                 None, task_models={'Chatbot': 'model_b'})
+        prompt = 'Say hello.'
+        expected = model.run(prompt, max_new_tokens=16)
+        expected_ids = model.get_kv_cache().tandem_token_ids[:]
+        answer, cache = runner.receive_prompt(prompt, conversation_text=prompt, current_model='model_b', max_new_tokens=16)
+        self.assertEqual(answer, expected)
+        self.assertEqual(cache.tandem_token_ids, expected_ids)
+        self.assertEqual(cache.get_seq_length(), len(expected_ids))
 
     def test_instruct_conversation_replay(self):
         model = Model(model_name='Qwen/Qwen2.5-0.5B-Instruct')
