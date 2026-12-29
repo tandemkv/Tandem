@@ -1,6 +1,8 @@
 """Optional Qwen/SmolLM/NVIDIA wiring for the local proof of concept."""
+
 from typing import Literal
 
+from src.defaults import DEFAULT_COMPLEXITY_THRESHOLD
 from src.routing.interfaces import Classifier
 from src.translation_layer.inference_runner import InferenceRunner
 from src.translation_layer.interfaces import KVCacheMapper
@@ -23,14 +25,20 @@ TASK_MODELS = {
 
 
 def build_demo_classifier() -> Classifier:
+    """Load the pinned NVIDIA classifier for the demo."""
     from src.adapters.nvidia_classifier import PromptClassifier
 
     return PromptClassifier()
 
 
-def build_demo_runner(*, classifier: Classifier | None = None, kv_cache_mapper: KVCacheMapper | None = None,
-                      mode: Literal["task", "complexity"] = "task",
-                      complexity_threshold: float = 0.5) -> InferenceRunner:
+def build_demo_runner(
+    *,
+    classifier: Classifier | None = None,
+    kv_cache_mapper: KVCacheMapper | None = None,
+    mode: Literal["task", "complexity"] = "task",
+    complexity_threshold: float = DEFAULT_COMPLEXITY_THRESHOLD,
+) -> InferenceRunner:
+    """Load the demo models and use the supplied routing and handoff overrides."""
     from src.models.model import Model
     from src.translation_layer.cache_mapper import QWEN, SMOLLM, CacheMapper
 
