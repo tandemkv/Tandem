@@ -35,7 +35,7 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [tool.mypy]
-files = ["src", "test"]
+files = ["src", "test", ".github/scripts"]
 exclude = "^src/venv/"
 explicit_package_bases = true
 disallow_untyped_defs = true

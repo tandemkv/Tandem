@@ -11,22 +11,28 @@ Usage:  build_index.py --public public --template site/index.html \
                        --output public/index.html [--tracked-dir pdfs]
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import os
 import subprocess
 import sys
 
+Sections = dict[str, list[tuple[str, str, datetime.datetime]]]
+
 PDF_LIST_MARKER = "<!-- PDF_LIST -->"
 GENERATED_MARKER = "<!-- GENERATED -->"
 
 
-def git_last_updated(repo_relative_path):
+def git_last_updated(repo_relative_path: str) -> datetime.datetime | None:
     """Commit time of a path, or None when git knows nothing about it."""
     try:
         out = subprocess.run(
             ["git", "log", "-1", "--format=%cI", "--", repo_relative_path],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         )
     except OSError:
         return None
@@ -39,33 +45,36 @@ def git_last_updated(repo_relative_path):
         return None
 
 
-def as_utc_text(moment):
+def as_utc_text(moment: datetime.datetime) -> str:
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def as_iso(moment):
+def as_iso(moment: datetime.datetime) -> str:
     return moment.astimezone(datetime.timezone.utc).isoformat()
 
 
-def time_tag(moment, css_class, prefix=""):
+def time_tag(moment: datetime.datetime, css_class: str, prefix: str = "") -> str:
     """A <time> the page's script rewrites into the reader's own timezone.
 
     The UTC text stays as the element's content so the page still reads
     correctly with JavaScript disabled.
     """
-    return ('<time class="%s" datetime="%s" data-prefix="%s">%s%s</time>'
-            % (css_class, escape(as_iso(moment)), escape(prefix),
-               escape(prefix), escape(as_utc_text(moment))))
+    return '<time class="%s" datetime="%s" data-prefix="%s">%s%s</time>' % (
+        css_class,
+        escape(as_iso(moment)),
+        escape(prefix),
+        escape(prefix),
+        escape(as_utc_text(moment)),
+    )
 
 
-def escape(text):
-    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                .replace('"', "&quot;"))
+def escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
-def collect(public_dir, tracked_dir):
-    """Map top-level section -> list of (href, filename, timestamp text)."""
-    sections = {}
+def collect(public_dir: str, tracked_dir: str) -> Sections:
+    """Map top-level section -> list of (href, filename, timestamp)."""
+    sections: Sections = {}
     for dirpath, _dirnames, filenames in os.walk(public_dir):
         for name in sorted(filenames):
             if not name.endswith(".pdf"):
@@ -78,13 +87,12 @@ def collect(public_dir, tracked_dir):
             if moment is None:
                 # Not committed (a pull request run, say): fall back to the
                 # file itself rather than showing nothing.
-                moment = datetime.datetime.fromtimestamp(
-                    os.path.getmtime(full), datetime.timezone.utc)
+                moment = datetime.datetime.fromtimestamp(os.path.getmtime(full), datetime.timezone.utc)
             sections.setdefault(section, []).append((href, name, moment))
     return sections
 
 
-def render(sections):
+def render(sections: Sections) -> str:
     lines = []
     for section in sorted(sections):
         lines.append("<h2>%s</h2>" % escape(section))
@@ -92,13 +100,13 @@ def render(sections):
         for href, name, moment in sections[section]:
             lines.append(
                 '  <li><a href="%s">%s</a>%s</li>'
-                % (escape(href), escape(name),
-                   time_tag(moment, "updated", "updated ")))
+                % (escape(href), escape(name), time_tag(moment, "updated", "updated "))
+            )
         lines.append("</ul>")
     return "\n".join(lines)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--public", default="public")
     parser.add_argument("--template", default="site/index.html")
@@ -111,15 +119,13 @@ def main():
 
     sections = collect(args.public, args.tracked_dir)
     if not sections:
-        print("build_index: warning, no PDFs found under %s" % args.public,
-              file=sys.stderr)
+        print("build_index: warning, no PDFs found under %s" % args.public, file=sys.stderr)
 
     with open(args.template) as handle:
         page = handle.read()
 
     if PDF_LIST_MARKER not in page:
-        sys.exit("build_index: %s has no %s marker"
-                 % (args.template, PDF_LIST_MARKER))
+        sys.exit("build_index: %s has no %s marker" % (args.template, PDF_LIST_MARKER))
 
     page = page.replace(PDF_LIST_MARKER, render(sections))
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -130,8 +136,7 @@ def main():
         handle.write(page)
 
     total = sum(len(v) for v in sections.values())
-    print("build_index: %d PDFs in %d sections, generated %s"
-          % (total, len(sections), generated))
+    print("build_index: %d PDFs in %d sections, generated %s" % (total, len(sections), generated))
 
 
 if __name__ == "__main__":
