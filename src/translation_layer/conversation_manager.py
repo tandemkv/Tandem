@@ -1,7 +1,14 @@
 """Per-conversation history and cache ownership for sequential inference."""
 import logging
+from typing import Protocol, cast
 
 from src.translation_layer.inference_runner import InferenceRunner
+
+
+class _ConversationCache(Protocol):
+    tandem_turn_complete: bool
+
+    def get_seq_length(self) -> int: ...
 
 
 class ConversationManager:
@@ -16,7 +23,7 @@ class ConversationManager:
         self.runner = runner
         self.current_model = current_model
         self.history: list[dict[str, str]] = []
-        self.kv_cache = None
+        self.kv_cache: _ConversationCache | None = None
         self.cached_token_ids: list[int] = []
         self.conversation_text = ""
         self.prefix_boundary = 0
@@ -40,13 +47,14 @@ class ConversationManager:
         else:
             suffix = turn
         text = self.conversation_text + suffix
-        answer, cache = self.runner.receive_prompt(
+        answer, result_cache = self.runner.receive_prompt(
             message, conversation_text=text, current_model=self.current_model,
             kv_cache=self.kv_cache, is_suffix=self.kv_cache is not None,
             uncached_suffix=suffix,
             cached_token_ids=list(self.cached_token_ids),
             prefix_boundary=self.prefix_boundary, max_new_tokens=max_new_tokens,
         )
+        cache = cast(_ConversationCache, result_cache)
         model = next((alias for alias, name in self.runner.model_names.items()
                       if name == getattr(cache, "tandem_model_name", None)), None)
         ids = getattr(cache, "tandem_token_ids", None)

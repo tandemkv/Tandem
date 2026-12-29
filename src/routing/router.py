@@ -2,11 +2,12 @@
 from collections.abc import Mapping
 import logging
 import math
+from typing import cast
 
 from src.routing.interfaces import ClassificationResult, Classifier
 
 
-def _validate_prompt(prompt):
+def _validate_prompt(prompt: str) -> None:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be nonempty text")
 
@@ -17,7 +18,8 @@ def analyze(prompt: str, *, classifier_model: Classifier) -> ClassificationResul
     return classifier_model(prompt)
 
 
-def validate_configuration(*, mode, threshold, task_models, model_a="model_a", model_b="model_b"):
+def validate_configuration(*, mode: str, threshold: float, task_models: Mapping[str, str] | None,
+                           model_a: str = "model_a", model_b: str = "model_b") -> None:
     """Validate routing settings before constructing a runner or invoking a classifier."""
     if mode not in ("task", "complexity"):
         raise ValueError("mode must be 'task' or 'complexity'")
@@ -59,5 +61,5 @@ def route(prompt: str, mode: str = "task", *, classifier_model: Classifier,
         logging.warning("Classifier failed; falling back to %s", model_a, exc_info=True)
         return model_a
     if mode == "task":
-        return task_models[result["task"]]
+        return cast(Mapping[str, str], task_models)[result["task"]]
     return model_a if result["complexity"] >= threshold else model_b

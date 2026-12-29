@@ -1,8 +1,13 @@
 """Greedy Instruct inference with explicit, copy-on-input cache handoff."""
 import copy
+from typing import TYPE_CHECKING, cast
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+if TYPE_CHECKING:
+    from transformers.cache_utils import CacheLayerMixin
+
 
 class Model:
     def __init__(self, *, model_name, kv_cache=None, device="cpu",
@@ -29,7 +34,8 @@ class Model:
         if len(cache.layers) != config.num_hidden_layers or length == 0:
             raise ValueError("incompatible cache: missing layers or empty history")
         expected = (1, config.num_key_value_heads, length, head_dim)
-        for layer in cache.layers:
+        for cache_layer in cache.layers:
+            layer = cast("CacheLayerMixin", cache_layer)
             for tensor in (layer.keys, layer.values):
                 if (tensor is None or tuple(tensor.shape) != expected
                         or tensor.dtype != self.model.dtype or tensor.device != self.model.device

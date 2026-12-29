@@ -6,8 +6,8 @@ Thanks for helping improve Tandem. Contributions can include source code, tests,
 
 Every contribution branch must have a corresponding GitHub issue, and the branch must be linked to that issue. This gives each change a clear purpose and keeps its discussion and review together.
 
-1. Search the [existing issues](https://github.com/jjustin-k/Tandem/issues) to see whether the work is already being discussed.
-2. If no issue covers the work, [open an issue](https://github.com/jjustin-k/Tandem/issues/new) describing the problem or proposed change. For a substantial change, discuss the approach before starting implementation.
+1. Search the [existing issues](https://github.com/tandemkv/Tandem/issues) to see whether the work is already being discussed.
+2. If no issue covers the work, [open an issue](https://github.com/tandemkv/Tandem/issues/new) describing the problem or proposed change. For a substantial change, discuss the approach before starting implementation.
 3. Create the branch from the issue page using GitHub's **Create a branch** action, or use **Link a branch** to associate an existing branch with the issue. This is the preferred way to ensure the branch is linked. If creating it locally, use a descriptive name that includes the issue number, such as `27-update-contributing-guide`, then link it from the issue page.
 4. Keep the work for that issue on its linked branch. If the scope changes substantially, update the issue or open a separate one and branch.
 
@@ -21,6 +21,24 @@ Do not start contribution work on an unlinked branch. If you have already create
 - Add or update tests when appropriate for the change. Do not claim a check passed unless you ran it.
 - For LaTeX or Markdown documents that build to PDF, use the repository's `make` targets where applicable and avoid committing generated build files unless the issue calls for them.
 - Review your diff before submitting. Remove unrelated edits, generated artifacts, credentials, and local configuration.
+
+## Python checks
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run the following from the repository root. CI uses uv 0.14.0 and the Python 3.14 interpreter selected by `.python-version`. The first sync creates `.venv` and installs the locked development tools and model dependencies.
+
+```sh
+uv sync --locked
+uv run --locked ruff check src test .github/scripts
+uv run --locked ruff format --check src test .github/scripts
+uv run --locked mypy
+uv run --locked python -m unittest discover -s test -v
+```
+
+Run these checks before opening a PR. The default tests run without downloading model weights. See the [real-model tests](src/translation_layer/README.md) for the opt-in checks.
+
+The routing core uses the standard library. Use `uv run --locked --no-dev python` for a core-only session. The default `dev` group and the optional [demo](src/demo/README.md) group both include `models`. Linux installs CPU PyTorch wheels.
+
+When changing dependencies, edit the relevant group in `pyproject.toml`, run `uv lock`, and include both files in the PR. Run the checks above to verify the updated lockfile.
 
 ## Open a pull request
 

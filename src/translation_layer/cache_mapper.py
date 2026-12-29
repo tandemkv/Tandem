@@ -2,6 +2,7 @@
 from bisect import bisect_right
 import hashlib
 from types import SimpleNamespace
+from typing import Protocol, cast
 
 import torch
 from huggingface_hub import hf_hub_download
@@ -95,12 +96,18 @@ def _load_map(source, target, checkpoint_file, normalization_file):
     return direction
 
 
+class _PrefixMetadata(Protocol):
+    tandem_model_name: str
+    tandem_model_revision: str | None
+    tandem_token_ids: list[int]
+
+
 class CacheMapper:
     """Load each direction's pinned map once for existing Tandem Models."""
 
     def __init__(self, models, directions=DIRECTIONS):
         models = {model.model_name: model for model in models}
-        self.directions = {}
+        self.directions: dict[tuple[str, str], SimpleNamespace] = {}
         for (source_pin, target_pin), (checkpoint_file, normalization_file) in directions.items():
             pair = source_pin[0], target_pin[0]
             if pair in self.directions:
@@ -156,7 +163,8 @@ class CacheMapper:
         for layer in range(cfg.num_hidden_layers):
             key, value = (part.transpose(0, 1).unsqueeze(0) for part in shaped[:, :, layer].unbind(1))
             translated.update(key * cos + rotate_half(key) * sin, value.contiguous(), layer)
-        translated.tandem_model_name = target_model.model_name
-        translated.tandem_model_revision = target_model.revision
-        translated.tandem_token_ids = prefix
+        metadata = cast(_PrefixMetadata, translated)
+        metadata.tandem_model_name = target_model.model_name
+        metadata.tandem_model_revision = target_model.revision
+        metadata.tandem_token_ids = prefix
         return translated, suffix
