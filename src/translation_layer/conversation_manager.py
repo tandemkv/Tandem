@@ -40,6 +40,7 @@ class ConversationManager:
         Model switches use the runner's kv_cache_mapper when it supports the
         direction and otherwise rerun the conversation natively. For continued
         use, adapters must tag translated prefixes with exact tandem_token_ids.
+        Invalid messages or inconsistent cache metadata raise ValueError.
         """
         if not is_nonempty_text(message):
             raise ValueError("message must be nonempty text")

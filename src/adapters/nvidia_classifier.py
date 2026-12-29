@@ -7,7 +7,7 @@ Weights use the NVIDIA Open Model License, not the repository's code license.
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import TypedDict
 
 import torch
 from huggingface_hub import hf_hub_download
@@ -40,8 +40,20 @@ COMPLEXITY_WEIGHTS = {
 }
 
 
+class ScoringConfig(TypedDict):
+    """Classifier label and normalization tables read from the model card's config."""
+
+    task_type_map: dict[str, str]
+    weights_map: dict[str, list[int]]
+    divisor_map: dict[str, float]
+
+
+class _NetworkConfig(ScoringConfig):
+    target_sizes: dict[str, int]
+
+
 class _Network(nn.Module):
-    def __init__(self, config: Mapping[str, Any], backbone_config: PretrainedConfig) -> None:
+    def __init__(self, config: _NetworkConfig, backbone_config: PretrainedConfig) -> None:
         super().__init__()
         # Construct architecture only; classifier checkpoint supplies all weights.
         self.backbone = AutoModel.from_config(backbone_config)
@@ -52,6 +64,7 @@ class _Network(nn.Module):
             self.add_module(f"head_{index}", head)
 
     def forward(self, tokens: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Pool the unmasked tokens and return logits for each prediction head."""
         hidden = self.backbone(
             input_ids=tokens["input_ids"], attention_mask=tokens["attention_mask"]
         ).last_hidden_state
@@ -62,7 +75,7 @@ class _Network(nn.Module):
         }
 
 
-def decode(logits: Mapping[str, torch.Tensor], config: Mapping[str, Any]) -> ClassificationResult:
+def decode(logits: Mapping[str, torch.Tensor], config: ScoringConfig) -> ClassificationResult:
     """Apply the publisher's class weights, normalization and rounding."""
     probabilities = logits["task_type"].softmax(-1)
     task_id = int(probabilities.argmax())
@@ -87,10 +100,12 @@ def decode(logits: Mapping[str, torch.Tensor], config: Mapping[str, Any]) -> Cla
 
 
 class PromptClassifier:
+    """Load the pinned classifier and tokenizer once for repeated requests."""
+
     def __init__(self) -> None:
         config_path = hf_hub_download(MODEL, "config.json", revision=REVISION)
         with open(config_path, encoding="utf-8") as source:
-            self.config = json.load(source)
+            self.config: _NetworkConfig = json.load(source)
         self.tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
         backbone_config = AutoConfig.from_pretrained(BACKBONE, revision=BACKBONE_REVISION)
         self.model = _Network(self.config, backbone_config)
@@ -100,6 +115,7 @@ class PromptClassifier:
 
     @torch.inference_mode()
     def __call__(self, prompt: str) -> ClassificationResult:
+        """Return the predicted task, its confidence, and weighted complexity scores."""
         tokens = self.tokenizer(
             prompt, truncation=True, max_length=CLASSIFIER_MAX_INPUT_TOKENS, return_tensors="pt"
         )

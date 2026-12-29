@@ -2,16 +2,15 @@
 
 import unittest
 from collections.abc import Callable
-from typing import Any
 
 import torch
 
-from src.adapters.nvidia_classifier import decode
+from src.adapters.nvidia_classifier import ScoringConfig, decode
 
 
 class ClassifierScoringTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config: dict[str, Any] = {
+        self.config: ScoringConfig = {
             "task_type_map": {"0": "Summarization", "1": "Code Generation"},
             "weights_map": {
                 "creativity_scope": [2, 1, 0],

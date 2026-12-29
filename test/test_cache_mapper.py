@@ -3,7 +3,7 @@
 import unittest
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
@@ -37,6 +37,23 @@ class Tokenizer:
 
 
 class DistilledMapperTests(unittest.TestCase):
+    def test_invalid_normalization_names_the_incompatible_statistic(self) -> None:
+        source = Mock(model_name=SMOLLM[0], revision=SMOLLM[1])
+        target = Mock(model_name=QWEN[0], revision=QWEN[1])
+        target.model.device = "cpu"
+        for adapter in (source, target):
+            adapter.model.config = SimpleNamespace(
+                hidden_size=8, num_attention_heads=1, num_hidden_layers=1, num_key_value_heads=1
+            )
+        checkpoint = {"layers": [[0]], "weights": torch.zeros(2, 1, 9, 8)}
+        norms = {name: torch.ones(2, 1, 8) for name in ("source_mean", "source_std", "target_mean")}
+        norms["target_std"] = torch.ones(2, 1, 7)
+        with (
+            patch("src.translation_layer.cache_mapper._load", side_effect=[checkpoint, {"model": norms}]),
+            self.assertRaisesRegex(ValueError, "Incompatible target_std feature layout"),
+        ):
+            CacheMapper([source, target])
+
     def test_split_moves_unshared_tail_to_target_suffix(self) -> None:
         src = Tokenizer(["a", "b", "c"])
         tgt = Tokenizer(["a", "bc"])

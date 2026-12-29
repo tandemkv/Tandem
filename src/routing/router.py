@@ -17,6 +17,7 @@ def analyze(prompt: str, *, classifier_model: Classifier) -> ClassificationResul
 
 
 def validate_classifier(classifier_model: Classifier) -> None:
+    """Raise TypeError before routing if the supplied classifier is not callable."""
     if not callable(classifier_model):
         raise TypeError("classifier_model must be callable")
 
@@ -74,6 +75,7 @@ def route(
     try:
         result = classifier_model(prompt)
     except Exception:
+        # Adapters define their own exceptions. Only invocation failures trigger fallback.
         logging.warning("Classifier failed; falling back to %s", model_a, exc_info=True)
         return model_a
     if mode == "task":

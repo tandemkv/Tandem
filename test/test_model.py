@@ -262,9 +262,13 @@ class RealModelTests(unittest.TestCase):
         from src.translation_layer.inference_runner import InferenceRunner
 
         classifier = Mock()
+        models = {
+            'model_a': Model(model_name='Qwen/Qwen2.5-0.5B-Instruct'),
+            'model_b': Model(model_name='HuggingFaceTB/SmolLM2-360M-Instruct'),
+        }
         runner = InferenceRunner(
-            Model(model_name='Qwen/Qwen2.5-0.5B-Instruct'),
-            Model(model_name='HuggingFaceTB/SmolLM2-360M-Instruct'),
+            models['model_a'],
+            models['model_b'],
             classifier,
             None,
             task_models={'Chatbot': 'model_b', 'Code Generation': 'model_a'},
@@ -276,7 +280,8 @@ class RealModelTests(unittest.TestCase):
                 prompt, conversation_text=prompt, current_model=choice, max_new_tokens=16
             )
             self.assertTrue(answer.strip())
-            loaded = runner._models[choice]
+            loaded = models[choice]
+            self.assertIs(runner._models[choice], loaded)
             self.assertIs(cache, loaded.get_kv_cache())
             first_cache = loaded.get_kv_cache()
             length = first_cache.get_seq_length()

@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 
 class Model:
+    """Load a causal model and tokenizer and track the latest generated cache."""
+
     def __init__(
         self,
         *,
@@ -72,7 +74,8 @@ class Model:
         The prompt is encoded verbatim with add_special_tokens=False, so include
         any chat framing in the text. With a cache, pass only the uncached
         suffix and set is_suffix=True.
-        Explicit caches work on every call; a constructor cache is used once.
+        An explicit cache overrides the single-use constructor cache.
+        Empty prompts and cached requests without is_suffix raise ValueError.
         """
         validate_prompt(prompt)
         cache = kv_cache if kv_cache is not None else self._initial_cache
@@ -91,6 +94,7 @@ class Model:
 
         Useful for split-prefix replay without retokenizing a boundary. The
         caller is responsible for the provenance of untagged external caches.
+        Return decoded text. Invalid IDs, limits, or caches raise ValueError.
         """
         if not tokens or any(
             not is_token_id(token) or token >= self.model.config.vocab_size for token in tokens
@@ -144,4 +148,5 @@ class Model:
         )
 
     def get_kv_cache(self) -> Any:
+        """Return the last generated cache, or None before the first successful call."""
         return self.cache

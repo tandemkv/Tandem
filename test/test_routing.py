@@ -63,9 +63,9 @@ class RoutingTests(unittest.TestCase):
 
     def test_missing_dependencies_or_policy_fail_before_inference(self) -> None:
         with self.assertRaises(TypeError):
-            router.route('Hello')  # type: ignore[call-arg]
+            router.route('Hello')  # type: ignore[call-arg]  # Missing required argument.
         with self.assertRaises(TypeError):
-            router.route('Hello', mode='complexity', classifier_model=None)  # type: ignore[arg-type]
+            router.route('Hello', mode='complexity', classifier_model=None)  # type: ignore[arg-type]  # Invalid input.
         with self.assertRaisesRegex(ValueError, 'task_models is required'):
             router.route('Hello', classifier_model=self.classifier)
         self.classifier.assert_not_called()

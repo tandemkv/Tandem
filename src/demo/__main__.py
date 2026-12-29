@@ -12,6 +12,7 @@ DEMO_MAX_NEW_TOKENS = 128
 
 
 def interactive_prompts() -> Iterator[str]:
+    """Yield trimmed, nonempty prompts until /quit, EOF, or interruption."""
     print("Enter a prompt, or type /quit to end the session.")
     while True:
         try:
@@ -26,6 +27,7 @@ def interactive_prompts() -> Iterator[str]:
 
 
 def main() -> None:
+    """Run independent batch prompts or one interactive conversation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompts", nargs="*", help="prompts to run in batch mode")
     args = parser.parse_args()

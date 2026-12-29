@@ -3,7 +3,7 @@
 import hashlib
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping
-from types import SimpleNamespace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
@@ -99,34 +99,51 @@ def _split(
     return alignment, target_encoding.input_ids[:target_count], target_encoding.input_ids[target_count:]
 
 
+@dataclass
+class _Direction:
+    source: "Model"
+    target: "Model"
+    layers: torch.Tensor
+    weights: torch.Tensor
+    source_mean: torch.Tensor
+    source_std: torch.Tensor
+    target_mean: torch.Tensor
+    target_std: torch.Tensor
+
+
 def _load_map(
     source: "Model", target: "Model", checkpoint_file: CheckpointFile, normalization_file: CheckpointFile
-) -> SimpleNamespace:
+) -> _Direction:
     """Load and check one direction's affine map against its two models."""
     device = target.model.device
     checkpoint = _load(*checkpoint_file)
     norms = _load(*normalization_file)["model"]
-    direction = SimpleNamespace(
+    layers = torch.as_tensor(checkpoint["layers"], device=device)
+    weights = checkpoint["weights"].to(device=device, dtype=torch.float32)
+
+    def statistic(name: str, adapter: "Model") -> torch.Tensor:
+        config = adapter.model.config
+        head_dimension = config.hidden_size // config.num_attention_heads
+        tensor = norms[name]
+        if tensor.shape != (
+            KV_COMPONENTS,
+            config.num_hidden_layers * config.num_key_value_heads,
+            head_dimension,
+        ):
+            raise ValueError(f"Incompatible {name} feature layout")
+        return tensor.to(device=device, dtype=torch.float32)
+
+    direction = _Direction(
         source=source,
         target=target,
-        layers=torch.as_tensor(checkpoint["layers"], device=device),
-        weights=checkpoint["weights"].to(device=device, dtype=torch.float32),
+        layers=layers,
+        weights=weights,
+        source_mean=statistic("source_mean", source),
+        source_std=statistic("source_std", source),
+        target_mean=statistic("target_mean", target),
+        target_std=statistic("target_std", target),
     )
-    for role, model in (("source", source.model), ("target", target.model)):
-        config = model.config
-        head_dimension = config.hidden_size // config.num_attention_heads
-        for stat in ("mean", "std"):
-            name = f"{role}_{stat}"
-            tensor = norms[name]
-            if tensor.shape != (
-                KV_COMPONENTS,
-                config.num_hidden_layers * config.num_key_value_heads,
-                head_dimension,
-            ):
-                raise ValueError(f"Incompatible {name} feature layout")
-            setattr(direction, name, tensor.to(device=device, dtype=torch.float32))
     source_config, target_config = source.model.config, target.model.config
-    layers = direction.layers
     if (
         layers.ndim != 2
         or layers.shape[0] != target_config.num_hidden_layers
@@ -143,7 +160,7 @@ def _load_map(
 
 
 def _project_prefix(
-    direction: SimpleNamespace, cache: Any, alignment: list[int], prefix_length: int
+    direction: _Direction, cache: Any, alignment: list[int], prefix_length: int
 ) -> torch.Tensor:
     source = direction.source.model
     keys = torch.stack([layer.keys[0] for layer in cache.layers])  # layer, head, token, head_dimension
@@ -185,7 +202,7 @@ class CacheMapper:
 
     def __init__(self, models: Iterable["Model"], directions: DirectionFiles = DIRECTIONS) -> None:
         models_by_name = {model.model_name: model for model in models}
-        self.directions: dict[tuple[str, str], SimpleNamespace] = {}
+        self.directions: dict[tuple[str, str], _Direction] = {}
         for (source_pin, target_pin), (checkpoint_file, normalization_file) in directions.items():
             pair = source_pin[0], target_pin[0]
             if pair in self.directions:
@@ -211,6 +228,11 @@ class CacheMapper:
         cached_token_ids: list[int],
         prefix_boundary: int,
     ) -> tuple[DynamicCache, list[int]]:
+        """Return the translated prefix and the remaining target token IDs.
+
+        Unsupported pairs raise UnsupportedTranslationError. Invalid provenance,
+        token boundaries, and mismatched model instances raise ValueError.
+        """
         direction = self.directions.get((source_model, target_model.model_name))
         if direction is None:
             raise UnsupportedTranslationError(source_model, target_model.model_name)
@@ -224,7 +246,7 @@ class CacheMapper:
         ):
             raise ValueError("Source cache provenance or token IDs do not match")
         direction.source._validate_cache(cache)
-        target_adapter = cast("Model", target_model)
+        target_adapter = direction.target
         alignment, prefix, suffix = _split(
             direction.source.tokenizer,
             target_adapter.tokenizer,

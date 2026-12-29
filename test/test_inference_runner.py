@@ -20,7 +20,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_conversation_text_is_required_before_routing(self) -> None:
         with self.assertRaises(TypeError):
-            self.runner.receive_prompt('hello')  # type: ignore[call-arg]
+            self.runner.receive_prompt('hello')  # type: ignore[call-arg]  # Missing required argument.
         for conversation_text in (None, '', '   ', 123):
             with (
                 self.subTest(conversation_text=conversation_text),
@@ -28,7 +28,7 @@ class RunnerTests(unittest.TestCase):
             ):
                 self.runner.receive_prompt(
                     'hello',
-                    conversation_text=conversation_text,  # type: ignore[arg-type]
+                    conversation_text=conversation_text,  # type: ignore[arg-type]  # Invalid input.
                     current_model='model_a',
                 )
         self.classifier.assert_not_called()
@@ -89,7 +89,7 @@ class RunnerTests(unittest.TestCase):
             self.model_a, self.model_b, self.classifier, None, task_models=self.task_models
         )
         with self.assertRaises(TypeError):
-            runner.receive_prompt('hello', conversation_text='hello')  # type: ignore[call-arg]
+            runner.receive_prompt('hello', conversation_text='hello')  # type: ignore[call-arg]  # Missing required argument.
         for current in ('unknown', ''):
             with self.assertRaisesRegex(ValueError, 'unknown model'):
                 runner.receive_prompt('hi', conversation_text='hi', current_model=current)
@@ -213,9 +213,9 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'nonempty model_name'):
             InferenceRunner(Mock(model_name=''), self.model_b, self.classifier, self.mapper)
         with self.assertRaisesRegex(TypeError, 'classifier_model must be callable'):
-            InferenceRunner(self.model_a, self.model_b, None, self.mapper)  # type: ignore[arg-type]
+            InferenceRunner(self.model_a, self.model_b, None, self.mapper)  # type: ignore[arg-type]  # Invalid input.
         with self.assertRaisesRegex(TypeError, 'kv_cache_mapper must be callable'):
-            InferenceRunner(self.model_a, self.model_b, self.classifier, object())  # type: ignore[arg-type]
+            InferenceRunner(self.model_a, self.model_b, self.classifier, object())  # type: ignore[arg-type]  # Invalid input.
         with self.assertRaisesRegex(ValueError, 'unknown model'):
             InferenceRunner(
                 self.model_a, self.model_b, self.classifier, self.mapper, task_models={'Chatbot': 'unknown'}

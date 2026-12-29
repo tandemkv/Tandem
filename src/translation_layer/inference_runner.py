@@ -1,7 +1,7 @@
 """Route between caller-supplied models with explicit cache handoff."""
 
 from collections.abc import Mapping
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from src.defaults import DEFAULT_COMPLEXITY_THRESHOLD, DEFAULT_MAX_NEW_TOKENS
 from src.models.interfaces import AnswerModel
@@ -83,6 +83,9 @@ class InferenceRunner:
         source IDs represented by the cache, including any framing/generated IDs.
         uncached_suffix allows routing on the user message while executing
         separately framed text. With a cache it requires is_suffix=True.
+
+        Invalid prompt, provenance, or handoff context raises ValueError.
+        Unsupported directions replay the conversation. Other mapper errors propagate.
         """
         validate_prompt(prompt)
         if not is_nonempty_text(conversation_text):
@@ -109,9 +112,9 @@ class InferenceRunner:
             raise ValueError("current_model disagrees with cache provenance")
         needs_handoff = choice != current_model and kv_cache is not None
         model = self._models[choice]
-        translated_cache = None
+        handoff = None
         if needs_handoff:
-            translated_cache, target_tokens = self._translate_cache(
+            handoff = self._translate_cache(
                 kv_cache,
                 self.model_names[current_model],
                 model,
@@ -119,10 +122,9 @@ class InferenceRunner:
                 cached_token_ids=cached_token_ids,
                 prefix_boundary=prefix_boundary,
             )
-        if translated_cache is not None:
-            answer = model.run_tokens(
-                cast(list[int], target_tokens), kv_cache=translated_cache, max_new_tokens=max_new_tokens
-            )
+        if handoff is not None:
+            translated_cache, target_tokens = handoff
+            answer = model.run_tokens(target_tokens, kv_cache=translated_cache, max_new_tokens=max_new_tokens)
         elif needs_handoff:
             # No map for this direction: process the whole conversation natively (FR-06).
             answer = model.run(conversation_text, max_new_tokens=max_new_tokens)
@@ -144,16 +146,16 @@ class InferenceRunner:
         conversation_text: str,
         cached_token_ids: list[int] | None,
         prefix_boundary: int | None,
-    ) -> tuple[Any, list[int]] | tuple[None, None]:
+    ) -> tuple[object, list[int]] | None:
         """Fall back to native replay only for an absent or unsupported mapper."""
         if self.kv_cache_mapper is None:
-            return None, None
+            return None
         if type(prefix_boundary) is not int or not 0 <= prefix_boundary <= len(conversation_text):
             raise ValueError("translation requires conversation_text and a character prefix_boundary")
         if not cache_matches_ids(cached_token_ids, cache):
             raise ValueError("cached_token_ids must match the source cache length")
         try:
-            return self.kv_cache_mapper(
+            result = self.kv_cache_mapper(
                 cache=cache,
                 source_model=source_model,
                 target_model=target_model,
@@ -162,4 +164,6 @@ class InferenceRunner:
                 prefix_boundary=prefix_boundary,
             )
         except UnsupportedTranslationError:
-            return None, None
+            return None
+        translated_cache, target_tokens = result
+        return None if translated_cache is None else (translated_cache, target_tokens)

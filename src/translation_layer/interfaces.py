@@ -15,6 +15,8 @@ class UnsupportedTranslationError(ValueError):
 
 
 class KVCacheMapper(Protocol):
+    """Translate a source prefix into a cache and suffix for the selected model."""
+
     def __call__(
         self,
         *,

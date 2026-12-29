@@ -6,8 +6,8 @@ Thanks for helping improve Tandem. Contributions can include source code, tests,
 
 Every contribution branch must have a corresponding GitHub issue, and the branch must be linked to that issue. This gives each change a clear purpose and keeps its discussion and review together.
 
-1. Search the [existing issues](https://github.com/jjustin-k/Tandem/issues) to see whether the work is already being discussed.
-2. If no issue covers the work, [open an issue](https://github.com/jjustin-k/Tandem/issues/new) describing the problem or proposed change. For a substantial change, discuss the approach before starting implementation.
+1. Search the [existing issues](https://github.com/tandemkv/Tandem/issues) to see whether the work is already being discussed.
+2. If no issue covers the work, [open an issue](https://github.com/tandemkv/Tandem/issues/new) describing the problem or proposed change. For a substantial change, discuss the approach before starting implementation.
 3. Create the branch from the issue page using GitHub's **Create a branch** action, or use **Link a branch** to associate an existing branch with the issue. This is the preferred way to ensure the branch is linked. If creating it locally, use a descriptive name that includes the issue number, such as `27-update-contributing-guide`, then link it from the issue page.
 4. Keep the work for that issue on its linked branch. If the scope changes substantially, update the issue or open a separate one and branch.
 

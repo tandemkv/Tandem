@@ -200,7 +200,7 @@ class ConversationTests(unittest.TestCase):
     def test_chatml_text_and_invalid_messages(self) -> None:
         for message in ('', '  ', None, 1):
             with self.assertRaises(ValueError):
-                self.conversation.send(message)  # type: ignore[arg-type]  # Invalid input
+                self.conversation.send(message)  # type: ignore[arg-type]  # Invalid input.
         self.route.assert_not_called()
         model_a = self.model_a
         self.conversation.send('hello')

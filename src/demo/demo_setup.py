@@ -25,6 +25,7 @@ TASK_MODELS = {
 
 
 def build_demo_classifier() -> Classifier:
+    """Load the pinned NVIDIA classifier for the demo."""
     from src.adapters.nvidia_classifier import PromptClassifier
 
     return PromptClassifier()
@@ -37,6 +38,7 @@ def build_demo_runner(
     mode: Literal["task", "complexity"] = "task",
     complexity_threshold: float = DEFAULT_COMPLEXITY_THRESHOLD,
 ) -> InferenceRunner:
+    """Load the demo models and use the supplied routing and handoff overrides."""
     from src.models.model import Model
     from src.translation_layer.cache_mapper import QWEN, SMOLLM, CacheMapper
 
